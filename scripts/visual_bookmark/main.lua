@@ -205,8 +205,15 @@ on_cache_state_change = function()
     end
 end
 
+local backfill_attempt_at = {}
+local backfill_in_flight = {}
+
 on_time_pos_backfill = function(_, pos)
     if not pos or #missing_thumbs == 0 then return end
+    local vid = mp.get_property("vid")
+    local vo_cfg = mp.get_property_bool("vo-configured", false)
+    if not vo_cfg or vid == "no" or vid == nil then return end
+    local now = mp.get_time()
     local snapshot = {}
     for i = 1, #missing_thumbs do
         snapshot[i] = missing_thumbs[i]
@@ -215,8 +222,14 @@ on_time_pos_backfill = function(_, pos)
         if math.abs(pos - item.time) <= 1.0 then
             if thumbs.has_jpg(item.thumb_key) then
                 remove_missing_thumb_key(item.thumb_key)
-            else
+                backfill_in_flight[item.thumb_key] = nil
+            elseif not backfill_in_flight[item.thumb_key]
+                and (not backfill_attempt_at[item.thumb_key] or (now - backfill_attempt_at[item.thumb_key]) >= 5.0)
+            then
+                backfill_attempt_at[item.thumb_key] = now
+                backfill_in_flight[item.thumb_key] = true
                 thumbs.capture_current_frame(item.thumb_key, function(ok)
+                    backfill_in_flight[item.thumb_key] = nil
                     if ok then
                         remove_missing_thumb_key(item.thumb_key)
                         if grid_ui.is_open() then grid_ui.refresh(entries) end
@@ -266,10 +279,15 @@ local function refresh_missing_thumbs()
 end
 
 local function persist()
-    store.save_all(log_full_path, entries)
+    local ok, err = store.save_all(log_full_path, entries)
+    if not ok then
+        msg.warn("failed to persist bookmark log: " .. tostring(err))
+        return false, err
+    end
     sync_chapters()
     refresh_missing_thumbs()
     grid_ui.refresh(entries)
+    return true
 end
 
 local function delete_entries_by_uids(uid_set)
@@ -298,13 +316,19 @@ local function delete_entries_by_uids(uid_set)
         end
     end
     if removed > 0 then
+        local prev_entries = entries
+        entries = kept
+        local ok, err = persist()
+        if not ok then
+            entries = prev_entries
+            toast("删除书签失败", "写入日志失败: " .. tostring(err or ""), nil, "808AFF")
+            return
+        end
         for tk in pairs(removed_keys) do
             if not kept_keys[tk] then
                 thumbs.remove_cache(tk)
             end
         end
-        entries = kept
-        persist()
         toast(string.format("已删除 %d 条书签", removed), nil, string.format("剩余 %d 条", #entries), "808AFF")
     end
 end
@@ -363,6 +387,12 @@ local function save_bookmark(file_only, target_time_override)
             table.remove(entries, best_idx)
             table.insert(entries, 1, e)
 
+            local ok, err = persist()
+            if not ok then
+                reload_entries()
+                toast("更新书签失败", "写入日志失败: " .. tostring(err or ""), nil, "808AFF")
+                return
+            end
             if old_thumb_key ~= e.thumb_key then
                 local still_used = false
                 for _, item in ipairs(entries) do
@@ -375,10 +405,11 @@ local function save_bookmark(file_only, target_time_override)
                     thumbs.remove_cache(old_thumb_key)
                 end
             end
-
-            persist()
-            thumbs.capture_current_frame(e.thumb_key, function(ok)
-                if ok and grid_ui.is_open() then grid_ui.refresh(entries) end
+            thumbs.capture_current_frame(e.thumb_key, function(cap_ok)
+                if cap_ok then
+                    remove_missing_thumb_key(e.thumb_key)
+                    if grid_ui.is_open() then grid_ui.refresh(entries) end
+                end
             end)
 
             local cur_count = 0
@@ -395,16 +426,27 @@ local function save_bookmark(file_only, target_time_override)
     local group = o.auto_group and store.detect_group(title, path, duration) or ""
     local e = store.create_entry(path, title, duration, save_t, group, "")
     table.insert(entries, 1, e)
-    persist()
+    local ok, err = persist()
+    if not ok then
+        table.remove(entries, 1)
+        toast("保存书签失败", "写入日志失败: " .. tostring(err or ""), nil, "808AFF")
+        return
+    end
 
     -- 分层采图：当前帧走即时 screenshot-to-file（含 Emby 网络流），非当前帧走后台 ffmpeg
     if not file_only and math.abs(save_t - cur_pos) < 0.8 then
-        thumbs.capture_current_frame(e.thumb_key, function(ok)
-            if ok and grid_ui.is_open() then grid_ui.refresh(entries) end
+        thumbs.capture_current_frame(e.thumb_key, function(cap_ok)
+            if cap_ok then
+                remove_missing_thumb_key(e.thumb_key)
+                if grid_ui.is_open() then grid_ui.refresh(entries) end
+            end
         end)
     else
-        thumbs.capture_at_time(e, function(ok)
-            if ok and grid_ui.is_open() then grid_ui.refresh(entries) end
+        thumbs.capture_at_time(e, function(cap_ok)
+            if cap_ok then
+                remove_missing_thumb_key(e.thumb_key)
+                if grid_ui.is_open() then grid_ui.refresh(entries) end
+            end
         end)
     end
 
@@ -434,11 +476,21 @@ local function bookmark_toggle_at(time_str)
         return
     end
     local threshold = tonumber(o.toggle_threshold_sec) or 5
+    local best_uid = nil
+    local best_diff = threshold + 1
     for _, e in ipairs(entries) do
-        if e.norm_path == cur_norm and math.abs((tonumber(e.time) or 0) - target_t) <= threshold then
-            delete_entries_by_uids({ [e.uid] = true })
-            return
+        local t = tonumber(e.time) or 0
+        if e.norm_path == cur_norm and t > 0.1 then
+            local diff = math.abs(t - target_t)
+            if diff <= threshold and diff < best_diff then
+                best_diff = diff
+                best_uid = e.uid
+            end
         end
+    end
+    if best_uid then
+        delete_entries_by_uids({ [best_uid] = true })
+        return
     end
     save_bookmark(false, target_t)
 end
@@ -495,12 +547,22 @@ local function jump_to_entry(entry)
             if entry.is_network and entry.title and entry.title ~= "" then
                 opts["force-media-title"] = entry.title
             end
+            local load_ok
             if next(opts) ~= nil then
-                mp.command_native({ "loadfile", entry.path, "append", -1, opts })
+                load_ok = pcall(mp.command_native, {
+                    name = "loadfile",
+                    url = entry.path,
+                    flags = "append",
+                    options = opts,
+                })
             else
-                mp.commandv("loadfile", entry.path, "append")
+                load_ok = pcall(mp.commandv, "loadfile", entry.path, "append")
             end
-            mp.set_property_number("playlist-pos", pl_count)
+            if load_ok then
+                mp.set_property_number("playlist-pos", pl_count)
+            else
+                pending_jump = nil
+            end
         end
     end
 
@@ -526,7 +588,12 @@ local function edit_entry_note(entry, new_note)
         end
     end
     if not updated then return end
-    persist()
+    local ok, err = persist()
+    if not ok then
+        reload_entries()
+        toast("更新备注失败", "写入日志失败: " .. tostring(err or ""), nil, "808AFF")
+        return
+    end
     if new_note ~= "" then
         toast("已更新书签备注", store.utf8_truncate(new_note, 34), nil, "A0E07F")
     else
@@ -557,7 +624,12 @@ local function set_entries_group(uid_set, new_group)
         end
     end
     if updated > 0 then
-        persist()
+        local ok, err = persist()
+        if not ok then
+            reload_entries()
+            toast("更新分组失败", "写入日志失败: " .. tostring(err or ""), nil, "808AFF")
+            return
+        end
         if new_group ~= "" then
             toast(string.format("已归入分组「%s」", store.utf8_truncate(new_group, 20)), nil,
                 string.format("共 %d 条", updated), "FEFBFF")
@@ -651,7 +723,10 @@ mp.register_event("file-loaded", function()
         pending_jump = nil
         local p = mp.get_property("path")
         if p and store.normalize_for_hash(p) == pj.norm_path and pj.time and pj.time > 0.1 then
-            mp.commandv("seek", pj.time, "absolute", "exact")
+            local cur_pos = mp.get_property_number("time-pos", 0) or 0
+            if math.abs(cur_pos - pj.time) > 1.5 then
+                mp.commandv("seek", pj.time, "absolute", "exact")
+            end
         end
     end
     reload_entries()
@@ -660,9 +735,12 @@ mp.register_event("file-loaded", function()
 end)
 mp.register_event("end-file", function()
     missing_thumbs = {}
+    backfill_attempt_at = {}
+    backfill_in_flight = {}
     stop_all_backfill()
 end)
 mp.register_event("shutdown", function()
+    thumbs.shutdown()
     local latest, load_ok = store.load_all(log_full_path)
     local active_keys = nil
     if load_ok then

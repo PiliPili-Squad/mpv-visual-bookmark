@@ -2,19 +2,12 @@
 
 local mp    = require("mp")
 local utils = require("mp.utils")
+local store = require("log_store")
 
 local M = {}
 
 local function ensure_dir(dir)
-    if not dir or dir == "" then return end
-    local info = utils.file_info(dir)
-    if info and info.is_dir then return end
-    if package.config:sub(1, 1) == "\\" then
-        local win_dir = dir:gsub("/", "\\")
-        mp.command_native({ name = "subprocess", args = { "cmd", "/c", "mkdir", win_dir }, playback_only = false })
-    else
-        mp.command_native({ name = "subprocess", args = { "mkdir", "-p", dir }, playback_only = false })
-    end
+    store.ensure_dir(dir)
 end
 
 local function expand_dir(dir)
@@ -88,8 +81,12 @@ local function copy_binary(src, dst)
     if not data then return false end
     local fout = io.open(dst, "wb")
     if not fout then return false end
-    fout:write(data)
-    fout:close()
+    local wok = fout:write(data)
+    local cok = fout:close()
+    if not wok or not cok then
+        os.remove(dst)
+        return false
+    end
     return true
 end
 
@@ -149,8 +146,12 @@ function M.export_ffmetadata(entries, target_norm_path, video_title, export_dir)
     if not f then
         return false, err or "写入文件失败"
     end
-    f:write(table.concat(lines, "\n") .. "\n")
-    f:close()
+    local wok, werr = f:write(table.concat(lines, "\n") .. "\n")
+    local cok, cerr = f:close()
+    if not wok or not cok then
+        os.remove(out_path)
+        return false, werr or cerr or "写入文件失败"
+    end
 
     return true, out_path, #chapters
 end

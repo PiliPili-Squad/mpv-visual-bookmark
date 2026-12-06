@@ -127,7 +127,7 @@ local function utf8_truncate_px(s, max_px, fs)
     if max_px <= 0 or fs <= 0 then return "" end
     local limit_w = max_px / fs
     local ellipsis_w = 0.65
-    local w, i, n, cut = 0, 1, #s, 0
+    local w, i, n = 0, 1, #s
     while i <= n do
         local b = s:byte(i)
         local step, cw
@@ -160,11 +160,12 @@ local function utf8_truncate_px(s, max_px, fs)
             return s:sub(1, tcut) .. "…"
         end
         w = w + cw
-        cut = i + step - 1
         i = i + step
     end
     return s
 end
+
+local check_entry_exists
 
 local function draw_round_rect(ass, x, y, w, h, r, fill_bgr, fill_alpha, border_bgr, border_size, border_alpha)
     ass:new_event()
@@ -670,6 +671,10 @@ render = function(skip_bitmaps)
         local ph_sub_fs = clamp(math.floor(11 * S), meta_fs - 1, math.floor(14 * S))
 
         local function draw_card_placeholder(c, entry, local_exists)
+            -- 本地 JPG 缩略图已存在、仅在极短时间内转码当前尺寸 BGRA 时，保留干净暗底，不闪现“暂未缓冲”误导文案
+            if cfg.thumbs.has_jpg(entry.thumb_key) then
+                return
+            end
             local cx = c.img_x + math.floor(c.img_w / 2)
             local cy_img = c.img_y + math.floor(c.img_h / 2)
             if entry.is_network then
@@ -708,19 +713,24 @@ render = function(skip_bitmaps)
 
             -- 上方 16:9 占位背景（无图或加载中显示柔和占位文字）
             draw_round_rect(ass, c.img_x, c.img_y, c.img_w, c.img_h, 0, "151418", "00", nil, 0)
-            local local_exists = entry.is_network or (entry._exists ~= false)
+            local local_exists = entry.is_network or check_entry_exists(entry)
             if not skip_bitmaps then
                 local bgra_path = cfg.thumbs.ensure_bgra(entry, c.img_w, c.img_h, function()
                     schedule_thumb_render()
                 end)
                 if bgra_path then
                     local oid = OVERLAY_ID_BASE + slot
-                    mp.command_native({
+                    local ov_ok = pcall(mp.command_native, {
                         "overlay-add", oid, c.img_x, c.img_y, bgra_path, 0, "bgra",
                         c.img_w, c.img_h, 4 * c.img_w
                     })
-                    state.active_ids[slot] = true
-                    used_slots[slot] = true
+                    if ov_ok then
+                        state.active_ids[slot] = true
+                        used_slots[slot] = true
+                    else
+                        os.remove(bgra_path)
+                        draw_card_placeholder(c, entry, local_exists)
+                    end
                 else
                     draw_card_placeholder(c, entry, local_exists)
                 end
@@ -1054,27 +1064,82 @@ local PASS_THROUGH_SYSTEM_KEYS = {
     ["close_win"] = true, ["power"] = true, ["unmapped"] = true, ["any_unicode"] = true,
 }
 
+-- 规范化键名：仅循环剥离已知修饰键前缀（ctrl+/shift+/alt+/meta+）转小写，
+-- 保留单 ASCII 字母主键原始大小写及 `+` 等特殊主键，避免大小写双绑键穿透
+local function normalize_key_id(k)
+    if type(k) ~= "string" then return "" end
+    local mods = {}
+    local rest = k
+    while true do
+        local m, after = rest:match("^([A-Za-z]+)%+(.+)$")
+        if not m then break end
+        local ml = m:lower()
+        if ml == "ctrl" or ml == "shift" or ml == "alt" or ml == "meta" then
+            mods[#mods + 1] = ml
+            rest = after
+        else
+            break
+        end
+    end
+    local key_part
+    if #rest == 1 and rest:match("^[A-Za-z]$") then
+        key_part = rest
+    else
+        key_part = rest:lower()
+    end
+    if #mods > 0 then
+        return table.concat(mods, "+") .. "+" .. key_part
+    end
+    return key_part
+end
+
 local function bind_grid_keys()
     local owned = {}
     for _, kb in ipairs(KEY_BINDINGS) do
-        owned[kb[1]:lower()] = true
+        owned[normalize_key_id(kb[1])] = true
         mp.add_forced_key_binding(kb[1], kb[2], kb[3], kb[4])
     end
     GRID_SHIELD_NAMES = {}
     local bindings = mp.get_property_native("input-bindings") or {}
     local seen = {}
     local idx = 0
-    local my_sec = "input_forced_" .. mp.get_script_name()
+    local script_name = mp.get_script_name()
+    local my_sec = "input_forced_" .. script_name
+    local open_binding_full = "script-binding " .. script_name .. "/open-list"
+    local open_msg_full = "script-message-to " .. script_name .. " open-list"
+
+    -- 识别用户绑定给本脚本 open-list 的快捷键（兼容 script-binding 与 script-message-to，不硬编码 h）
+    -- 仅在网格态允许再次按下同一快捷键关闭书签；输入框打开时会先 unbind_grid_keys 并转为正常打字
+    local toggle_close_keys = {}
+    for _, b in ipairs(bindings) do
+        local k = b and b.key
+        local cmd = b and b.cmd
+        if k and k ~= "" and type(cmd) == "string" and b.section ~= my_sec then
+            if cmd:find(open_binding_full, 1, true)
+                or cmd:find("script-binding visual_bookmark/open-list", 1, true)
+                or cmd:find(open_msg_full, 1, true)
+                or cmd:find("script-message-to visual_bookmark open-list", 1, true)
+            then
+                toggle_close_keys[normalize_key_id(k)] = true
+            end
+        end
+    end
+
     for _, b in ipairs(bindings) do
         local k = b and b.key
         if k and k ~= "" and b.section ~= my_sec then
             local kl = k:lower()
-            if not owned[kl] and not seen[kl] and not PASS_THROUGH_SYSTEM_KEYS[kl] then
-                seen[kl] = true
+            local nk = normalize_key_id(k)
+            if not owned[nk] and not seen[nk] and not PASS_THROUGH_SYSTEM_KEYS[kl] then
+                seen[nk] = true
                 idx = idx + 1
                 local bname = "bm_gblk_" .. idx
                 table.insert(GRID_SHIELD_NAMES, bname)
-                mp.add_forced_key_binding(k, bname, function() end)
+                if toggle_close_keys[nk] then
+                    mp.add_forced_key_binding(k, bname, function() M.close() end)
+                else
+                    mp.add_forced_key_binding(k, bname, function() end)
+                end
             end
         end
     end
@@ -1133,7 +1198,7 @@ local function open_input_box(opts)
 
     local owned_in_keys = {}
     local function bind_in(key, name, fn, flags)
-        owned_in_keys[key:lower()] = true
+        owned_in_keys[normalize_key_id(key)] = true
         table.insert(INPUT_KEY_BINDINGS, name)
         mp.add_forced_key_binding(key, name, fn, flags)
     end
@@ -1234,6 +1299,10 @@ local function open_input_box(opts)
             if target and cfg.callbacks.on_jump then
                 close_input_box(false, true)
                 cfg.callbacks.on_jump(target)
+                if is_open then
+                    bind_grid_keys()
+                    render(false)
+                end
                 return
             end
         end
@@ -1264,7 +1333,6 @@ local function open_input_box(opts)
             if idx then
                 local entry = state.filtered[idx]
                 local now = mp.get_time()
-                ib.result_picked = true
                 if mod == "ctrl" then
                     if state.selected[entry.uid] then state.selected[entry.uid] = nil
                     else state.selected[entry.uid] = true end
@@ -1309,7 +1377,6 @@ local function open_input_box(opts)
 
     local function move_search_cursor(delta)
         if not state.input_box or state.input_box.mode ~= "search" then return end
-        state.input_box.result_picked = true
         move_cursor(delta)
     end
 
@@ -1370,8 +1437,9 @@ local function open_input_box(opts)
         local k = b and b.key
         if k and k ~= "" and b.section ~= my_sec then
             local kl = k:lower()
-            if not owned_in_keys[kl] and not seen_in[kl] and not PASS_THROUGH_SYSTEM_KEYS[kl] then
-                seen_in[kl] = true
+            local nk = normalize_key_id(k)
+            if not owned_in_keys[nk] and not seen_in[nk] and not PASS_THROUGH_SYSTEM_KEYS[kl] then
+                seen_in[nk] = true
                 bidx = bidx + 1
                 if #k == 1 and k:byte(1) >= 0x21 and k:byte(1) <= 0x7E then
                     local ch = k
@@ -1441,14 +1509,12 @@ local function handle_search()
             state.page = 1
             state.cursor = 1
             if state.input_box then
-                state.input_box.result_picked = false
                 state.input_box.label = "搜索 · " .. active_tab_label()
             end
             rebuild_filtered()
             render(false)
         end,
         on_change = function(text)
-            if state.input_box then state.input_box.result_picked = false end
             state.search_query = (text or ""):gsub("^%s*(.-)%s*$", "%1")
             state.page = 1
             state.cursor = 1
@@ -1580,8 +1646,6 @@ KEY_BINDINGS = {
     { "MBTN_BACK",      "bm_mback",      function() end },
     { "MBTN_FORWARD",   "bm_mfwd",       function() end },
     { "SPACE",          "bm_blk_space",  function() end },
-    { "H",              "bm_blk_hist",   function() end },
-    { "c",              "bm_blk_clip",   function() end },
     { "CTRL+MBTN_LEFT", "bm_ctrl_click", function() handle_click("ctrl") end },
     { "SHIFT+MBTN_LEFT","bm_shift_click",function() handle_click("shift") end },
     { "ENTER",          "bm_enter",      function()
@@ -1658,6 +1722,47 @@ local function render_toast_frame(title, subtitle, meta, dot_bgr, opacity, y_off
 
     local has_sub  = (subtitle ~= nil and subtitle ~= "")
     local has_meta = (meta ~= nil and meta ~= "")
+
+    -- 网格打开期间：vo=gpu-next 下 overlay-add 位图绘制在 ASS 之上，
+    -- 因此将 Toast 收拢为紧凑单行胶囊并严格放在顶部安全栏 (0..top_h) 内居中，物理避开卡片缩略图
+    if is_open and state.layout and state.layout.top_h and state.layout.top_h >= 36 then
+        local safe_h = state.layout.top_h
+        local c_fs   = clamp(math.floor(14 * S), math.floor(safe_h * 0.28), math.floor(18 * S))
+        local c_pad_x = math.floor(16 * S)
+        local c_pad_y = math.max(5, math.floor((safe_h - c_fs) * 0.26))
+        local c_box_h = math.min(safe_h - 8, c_fs + c_pad_y * 2)
+        local c_dot_r = math.max(3, math.floor(4 * S))
+        local c_dot_gap = math.floor(8 * S)
+        local parts = { title }
+        if has_sub then parts[#parts + 1] = subtitle end
+        if has_meta then parts[#parts + 1] = meta end
+        local line_txt = table.concat(parts, "  ·  ")
+        local max_box_w = math.floor(W * 0.46)
+        local text_max_px = math.max(80, max_box_w - c_pad_x * 2 - c_dot_r * 2 - c_dot_gap)
+        line_txt = utf8_truncate_px(line_txt, text_max_px, c_fs)
+        local c_box_w = clamp(
+            math.floor(180 * S),
+            math.ceil(utf8_display_width(line_txt) * c_fs) + c_pad_x * 2 + c_dot_r * 2 + c_dot_gap,
+            max_box_w
+        )
+        local bx = math.floor((W - c_box_w) / 2)
+        local by = math.max(4, math.floor((safe_h - c_box_h) / 2)) + math.floor(y_offset * 0.4)
+        local cy = by + math.floor(c_box_h / 2)
+
+        local ass = assdraw.ass_new()
+        draw_round_rect(ass, bx, by, c_box_w, c_box_h, math.floor(c_box_h / 2),
+            cfg.bg_bgr, alpha_hex(opacity, "18"), cfg.fg_bgr, border_w, alpha_hex(opacity, "C8"))
+        draw_round_rect(ass, bx + c_pad_x, cy - c_dot_r, c_dot_r * 2, c_dot_r * 2, c_dot_r,
+            dot_bgr or cfg.fg_bgr, alpha_hex(opacity, "08"), nil, 0)
+        draw_text(ass, bx + c_pad_x + c_dot_r * 2 + c_dot_gap, cy, 4, c_fs,
+            cfg.fg_bgr, alpha_hex(opacity, "00"), true, line_txt)
+
+        toast_overlay.res_x = W
+        toast_overlay.res_y = H
+        toast_overlay.data  = ass.text
+        toast_overlay:update()
+        return
+    end
 
     local w_title = dot_r * 2 + dot_gap + utf8_display_width(title) * title_fs
     local w_meta  = has_meta and (meta_gap + utf8_display_width(meta) * sub_fs) or 0
@@ -1757,19 +1862,25 @@ function M.is_open()
     return is_open
 end
 
-local function cache_entry_exists(list)
-    for _, e in ipairs(list) do
-        if e.is_network then
-            e._exists = true
-        else
-            e._exists = cfg.store.file_exists(e.path)
-        end
+local EXISTS_CACHE_TTL = 20
+local exists_cache = {} -- norm_path -> { exists = bool, ts = mp.get_time() }
+
+check_entry_exists = function(e)
+    if not e or e.is_network then return true end
+    local key = (e.norm_path and e.norm_path ~= "") and e.norm_path or e.path
+    if not key or key == "" then return false end
+    local now = mp.get_time()
+    local cached = exists_cache[key]
+    if cached and (now - cached.ts) < EXISTS_CACHE_TTL then
+        return cached.exists
     end
+    local ok = cfg.store.file_exists(e.path)
+    exists_cache[key] = { exists = ok, ts = now }
+    return ok
 end
 
 function M.refresh(entries)
     state.all_entries = entries or {}
-    cache_entry_exists(state.all_entries)
     if is_open then
         rebuild_tabs()
         if not tab_anim.timer then
@@ -1784,7 +1895,6 @@ end
 function M.open(entries)
     if is_open then M.close(); return end
     state.all_entries  = entries or {}
-    cache_entry_exists(state.all_entries)
     state.search_query = ""
     state.selected     = {}
     state.hovered      = nil

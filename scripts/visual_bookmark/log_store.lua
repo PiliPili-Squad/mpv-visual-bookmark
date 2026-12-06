@@ -4,13 +4,58 @@
 
 local mp    = require("mp")
 local utils = require("mp.utils")
-local bit   = require("bit")
+
+local bit
+do
+    local ok_bit, b = pcall(require, "bit")
+    if ok_bit and b and b.bxor and b.lshift and b.tobit and b.tohex then
+        bit = b
+    else
+        local ok_b32, b32 = pcall(require, "bit32")
+        if ok_b32 and b32 then
+            bit = {
+                bxor = b32.bxor,
+                lshift = b32.lshift,
+                tobit = function(x) return x % 4294967296 end,
+                tohex = function(x, n)
+                    local u = math.floor(x) % 4294967296
+                    return string.format("%0" .. tostring(n or 8) .. "x", u)
+                end,
+            }
+        else
+            local function bxor32(a, b2)
+                a = math.floor(a) % 4294967296
+                b2 = math.floor(b2) % 4294967296
+                local res, p = 0, 1
+                for _ = 1, 32 do
+                    local da, db = a % 2, b2 % 2
+                    if da ~= db then res = res + p end
+                    a = (a - da) / 2
+                    b2 = (b2 - db) / 2
+                    p = p * 2
+                end
+                return res
+            end
+            bit = {
+                bxor = bxor32,
+                lshift = function(x, n)
+                    return (math.floor(x) * (2 ^ n)) % 4294967296
+                end,
+                tobit = function(x) return math.floor(x) % 4294967296 end,
+                tohex = function(x, n)
+                    local u = math.floor(x) % 4294967296
+                    return string.format("%0" .. tostring(n or 8) .. "x", u)
+                end,
+            }
+        end
+    end
+end
 
 local M = {}
 
 local STRIP_QUERY_KEYS = {
     api_key = true, ["x-emby-token"] = true, ["x-mediabrowser-token"] = true,
-    expires = true, signature = true, token = true, auth = true, playSessionId = true,
+    expires = true, signature = true, token = true, auth = true,
     playsessionid = true, deviceid = true,
 }
 
@@ -109,33 +154,63 @@ local function next_uid(norm_path, time_sec, date_str)
     return string.format("%s|%.2f|%s#%d", norm_path, tonumber(time_sec) or 0, date_str or "", uid_seq)
 end
 
+local KNOWN_KV_KEYS = {
+    length = true,
+    time   = true,
+    group  = true,
+    note   = true,
+    slot   = true,
+}
+
 local function parse_line(line)
     if not line or trim(line) == "" then return nil end
     local date_str, rest = line:match("^%[(.-)%]%s*(.+)$")
     if not rest then return nil end
 
     local parts = {}
-    for seg in (rest .. " | "):gmatch("(.-)%s*|%s*") do
+    for seg in (rest .. "|"):gmatch("(.-)|") do
         table.insert(parts, seg)
+    end
+    while #parts > 0 and trim(parts[#parts]) == "" do
+        table.remove(parts)
     end
     if #parts < 2 then return nil end
 
     local raw_first = trim(parts[1])
-    local title, path, start_idx
+    local title, path_start
     if raw_first:sub(1, 1) == '"' and raw_first:sub(-1) == '"' then
         title = raw_first:sub(2, -2)
-        path = trim(parts[2])
-        start_idx = 3
+        path_start = 2
     else
-        path = raw_first
-        title = basename_no_ext(path)
-        start_idx = 2
+        title = nil
+        path_start = 1
     end
+    if path_start > #parts then return nil end
+
+    -- 从右侧反向剥离已知 key=value 字段，使路径中即使含 `|` 也能完整还原
+    local right_idx = #parts
+    local kv_list = {}
+    while right_idx > path_start do
+        local kv = trim(parts[right_idx])
+        local k, v = kv:match("^([%w_-]+)=(.*)$")
+        if k and KNOWN_KV_KEYS[k] then
+            table.insert(kv_list, { k = k, v = v })
+            right_idx = right_idx - 1
+        else
+            break
+        end
+    end
+
+    local path_segs = {}
+    for i = path_start, right_idx do
+        path_segs[#path_segs + 1] = parts[i]
+    end
+    local path = trim(table.concat(path_segs, "|"))
     if path == "" then return nil end
 
     local entry = {
         date   = date_str or os.date("%Y-%m-%dT%H:%M:%S"),
-        title  = title ~= "" and title or basename_no_ext(path),
+        title  = (title and title ~= "") and title or basename_no_ext(path),
         path   = path,
         length = 0,
         time   = 0,
@@ -143,17 +218,14 @@ local function parse_line(line)
         note   = "",
     }
 
-    for i = start_idx, #parts do
-        local kv = trim(parts[i])
-        local k, v = kv:match("^([%w_-]+)=(.*)$")
-        if k then
-            if k == "length" then entry.length = tonumber(v) or 0
-            elseif k == "time" then entry.time = tonumber(v) or 0
-            elseif k == "group" then entry.group = v
-            elseif k == "note" then entry.note = v
-            end
-            -- slot=... 等旧字段静默忽略
+    for i = #kv_list, 1, -1 do
+        local k, v = kv_list[i].k, kv_list[i].v
+        if k == "length" then entry.length = tonumber(v) or 0
+        elseif k == "time" then entry.time = tonumber(v) or 0
+        elseif k == "group" then entry.group = v
+        elseif k == "note" then entry.note = v
         end
+        -- slot=... 等旧字段静默忽略
     end
 
     entry.is_network = M.is_protocol(entry.path)
@@ -165,11 +237,12 @@ end
 
 local function format_line(e)
     local safe_title = (e.title or ""):gsub('"', "'"):gsub("|", " "):gsub("[\r\n]", " ")
+    local safe_path  = (e.path or ""):gsub("[\r\n]", "")
     local safe_note  = (e.note or ""):gsub("|", " "):gsub("[\r\n]", " ")
     local safe_group = trim((e.group or ""):gsub("[|\r\n]", ""))
     local segs = {
         string.format('[%s] "%s"', e.date or os.date("%Y-%m-%dT%H:%M:%S"), safe_title),
-        e.path,
+        safe_path,
         string.format("length=%.3f", tonumber(e.length) or 0),
         string.format("time=%.3f", tonumber(e.time) or 0),
     }
@@ -247,18 +320,75 @@ function M.load_all(full_path)
     return rev, true
 end
 
+local win_mkdir_ffi = nil
+if package.config:sub(1, 1) == "\\" then
+    local ok_ffi, ffi = pcall(require, "ffi")
+    if ok_ffi and ffi then
+        local cdef_ok = pcall(ffi.cdef, [[
+            int __stdcall MultiByteToWideChar(unsigned int CodePage, unsigned long dwFlags,
+                const char* lpMultiByteStr, int cbMultiByte, unsigned short* lpWideCharStr, int cchWideChar);
+            int __stdcall CreateDirectoryW(const unsigned short* lpPathName, void* lpSecurityAttributes);
+        ]])
+        if cdef_ok then
+            local function utf8_to_wide(s)
+                local wlen = ffi.C.MultiByteToWideChar(65001, 0, s, -1, nil, 0)
+                if wlen <= 0 then return nil end
+                local buf = ffi.new("unsigned short[?]", wlen)
+                if ffi.C.MultiByteToWideChar(65001, 0, s, -1, buf, wlen) <= 0 then return nil end
+                return buf
+            end
+            win_mkdir_ffi = function(win_dir)
+                local cleaned = win_dir:gsub("[\\/]+$", "")
+                if cleaned == "" then return end
+                local prefix, rest = cleaned:match("^(%a:\\)(.*)$")
+                if not prefix then
+                    prefix, rest = cleaned:match("^(\\\\[^\\]+\\[^\\]+\\)(.*)$")
+                end
+                if not prefix then
+                    prefix, rest = "", cleaned
+                end
+                local cur = prefix:gsub("\\$", "")
+                for seg in rest:gmatch("[^\\]+") do
+                    cur = (cur == "" and seg) or (cur .. "\\" .. seg)
+                    local w = utf8_to_wide(cur)
+                    if w then
+                        ffi.C.CreateDirectoryW(w, nil)
+                    end
+                end
+            end
+        end
+    end
+end
+
+function M.ensure_dir(dir)
+    if not dir or dir == "" then return end
+    local info = utils.file_info(dir)
+    if info and info.is_dir then return end
+    if package.config:sub(1, 1) == "\\" then
+        local win_dir = dir:gsub("/", "\\")
+        if win_mkdir_ffi then
+            pcall(win_mkdir_ffi, win_dir)
+            local after = utils.file_info(dir)
+            if after and after.is_dir then return end
+        end
+        mp.command_native({
+            name = "subprocess",
+            args = {
+                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "[void][System.IO.Directory]::CreateDirectory([Console]::In.ReadToEnd().Trim())",
+            },
+            stdin_data = win_dir,
+            playback_only = false,
+        })
+    else
+        mp.command_native({ name = "subprocess", args = { "mkdir", "-p", dir }, playback_only = false })
+    end
+end
+
 local function ensure_parent_dir(full_path)
     local dir = utils.split_path(full_path)
     if not dir or dir == "" then return end
-    local info = utils.file_info(dir)
-    if not info or not info.is_dir then
-        if package.config:sub(1, 1) == "\\" then
-            local win_dir = dir:gsub("/", "\\")
-            mp.command_native({ name = "subprocess", args = { "cmd", "/c", "mkdir", win_dir }, playback_only = false })
-        else
-            mp.command_native({ name = "subprocess", args = { "mkdir", "-p", dir }, playback_only = false })
-        end
-    end
+    M.ensure_dir(dir)
 end
 
 local function atomic_write_file(full_path, write_fn)
@@ -269,10 +399,10 @@ local function atomic_write_file(full_path, write_fn)
     local f, err = io.open(tmp, "w")
     if not f then return false, err end
     local wok, werr = pcall(write_fn, f)
-    f:close()
-    if not wok then
+    local cok, cerr = f:close()
+    if not wok or not cok then
         os.remove(tmp)
-        return false, werr
+        return false, (not wok and werr) or cerr or "write/close failed"
     end
 
     local had_orig = M.file_exists(full_path)
@@ -306,7 +436,7 @@ function M.save_all(full_path, entries_newest_first)
     return atomic_write_file(full_path, function(f)
         -- 文件内按时间正序写入（追加在末尾，兼容旧版日志顺序）
         for i = #entries_newest_first, 1, -1 do
-            f:write(format_line(entries_newest_first[i]) .. "\n")
+            assert(f:write(format_line(entries_newest_first[i]) .. "\n"))
         end
     end)
 end
@@ -348,7 +478,7 @@ function M.save_ui_state(full_path, patch)
         return false, encoded or "json encode failed"
     end
     return atomic_write_file(full_path, function(f)
-        f:write(encoded .. "\n")
+        assert(f:write(encoded .. "\n"))
     end)
 end
 

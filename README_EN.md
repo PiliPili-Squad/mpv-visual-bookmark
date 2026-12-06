@@ -19,7 +19,7 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 - **Backward Compatible & Exportable**: Fully compatible with `mpvBookmark.log` format; exports FFMETADATA chapter files and screenshot collections.
 
 ## Requirements
-- **mpv (built with LuaJIT)**: The bookmark store relies on LuaJIT's built-in `bit` library (default on mainstream Windows builds and macOS Homebrew; some Linux distros ship Lua 5.2 builds and require a LuaJIT-enabled mpv).
+- **mpv (LuaJIT recommended, non-LuaJIT supported)**: Includes automatic `bit` / `bit32` / pure-Lua arithmetic hash fallbacks for cross-build compatibility (LuaJIT is recommended for best performance and zero-subprocess Windows directory creation via FFI).
 - **`ffmpeg` (Required)**: Used to resize thumbnails, capture non-current local frames, and convert JPGs to BGRA bitmaps for `overlay-add`. Ensure `ffmpeg` is in `PATH` or set `ffmpeg_path` in `visual_bookmark.conf`.
 - **Optional**: `uosc` (for right-click timeline bookmarking) and [`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache) (for zero-traffic network thumbnail backfilling).
 
@@ -44,6 +44,7 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 | :--- | :--- |
 | `Arrow Keys` / `Wheel` | Navigate cards / change page |
 | `Enter` / `Left Click` | Jump to selected bookmark |
+| `CTRL+Click` / `SHIFT+Click` / `CTRL+a` | Multi-select / range-select / select all |
 | `[` / `]` | Switch tabs (Current File / All / Groups) |
 | `s` | Toggle sort order |
 | `l` / Layout button | Cycle grid layout density (persisted) |
@@ -52,7 +53,20 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 | `g` | Assign or change group |
 | `e` / `E` | Export FFMETADATA chapters / screenshot pack |
 | `DEL` | Delete selected bookmark |
-| `ESC` | Close bookmark grid |
+| `ESC` / `Right Click` / Toggle key (e.g. `h`) | Close bookmark grid (letters still type normally in input mode) |
+
+## Common Configuration (`script-opts/visual_bookmark.conf`)
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `log_path` / `log_file` | `~~/files` / `mpvBookmark.log` | Bookmark log directory and filename |
+| `cache_dir` / `cache_max_mb` | `~~/_cache/bookmarks` / `100` | Thumbnail cache directory and total size cap in MB (`0` = unlimited) |
+| `export_dir` / `ffmpeg_path` | `~~/exports` / `ffmpeg` | Export output directory and `ffmpeg` binary path |
+| `groups` / `auto_group` | empty / `yes` | Custom tab groups (comma-separated) and auto TV/Movie grouping |
+| `dedup_threshold_sec` / `resume_offset` | `2` / `-1` | Nearby bookmark dedup window (sec) and jump offset (sec) |
+| `close_on_jump` / `delete_on_jump` | `yes` / `no` | Auto-close grid on jump / auto-delete bookmark after jump |
+| `mark_bookmark_as_chapter` / `toggle_threshold_sec` | `yes` / `5` | Sync bookmarks as timeline chapters and right-click delete tolerance (sec) |
+| `capture_network_backfill` | `no` | Allow direct background network backfill when `mpv-stream-cache` is absent |
+| `grid_layout` / `font` / `osd_messages` | `auto` / `Noto Sans CJK SC Medium` / `yes` | Initial layout, UI font, and OSD toast toggle |
 
 ## Credits & License
 - Log format inspired by and compatible with `SimpleBookmark` from [Eisa01/mpv-scripts](https://github.com/Eisa01/mpv-scripts).

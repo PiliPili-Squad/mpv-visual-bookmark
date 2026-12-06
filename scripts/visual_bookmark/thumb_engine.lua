@@ -4,6 +4,7 @@
 local mp    = require("mp")
 local msg   = require("mp.msg")
 local utils = require("mp.utils")
+local store = require("log_store")
 
 local M = {}
 
@@ -18,25 +19,90 @@ local normalize_path_fn = nil
 local in_flight_cur = {}   -- thumb_key -> { on_done_cb, ... } (通道 1 独立锁，绝不被通道 2 代理任务阻塞)
 local in_flight = {}       -- key -> { on_done_cb, ... }
 local failed_at = {}       -- key -> mp.get_time()
-local queue     = {}       -- pending capture jobs
+local queue     = {}       -- pending capture jobs (慢速视频抽帧)
 local running   = 0
-local MAX_CONCURRENCY = 2
+local bgra_queue   = {}    -- pending local JPG->BGRA fast transcode jobs
+local bgra_running = 0
+local active_jobs = {}     -- token -> { handle = cmd_handle, timer = timeout_timer }
+local active_seq  = 0
+local latest_bgra_by_key = {} -- thumb_key -> latest bgra filename (替代全目录 readdir 且防旧尺寸误删新图)
+local is_shutting_down = false
+local MAX_CONCURRENCY      = 2
+local MAX_BGRA_CONCURRENCY = 6
+local JOB_TIMEOUT_SEC = 25
 local FAIL_COOLDOWN   = 300 -- 失败冷却 5 分钟
 
 local function ensure_dir(dir)
-    local info = utils.file_info(dir)
-    if info and info.is_dir then return end
-    if package.config:sub(1, 1) == "\\" then
-        local win_dir = dir:gsub("/", "\\")
-        mp.command_native({ name = "subprocess", args = { "cmd", "/c", "mkdir", win_dir }, playback_only = false })
-    else
-        mp.command_native({ name = "subprocess", args = { "mkdir", "-p", dir }, playback_only = false })
-    end
+    store.ensure_dir(dir)
 end
 
 local function file_exists(p)
     local info = utils.file_info(p)
     return info ~= nil and info.is_file == true and (info.size or 0) > 0
+end
+
+local function bgra_file_valid(p, w, h)
+    local info = utils.file_info(p)
+    local expected = (tonumber(w) or 0) * (tonumber(h) or 0) * 4
+    if not info or info.is_file ~= true then
+        return false
+    end
+    if expected <= 0 or (info.size or 0) ~= expected then
+        os.remove(p)
+        return false
+    end
+    return true
+end
+
+local function run_tracked_subprocess(req, on_finish)
+    if is_shutting_down then
+        on_finish(false, { status = -1, stderr = "shutting_down" })
+        return
+    end
+    active_seq = active_seq + 1
+    local token = active_seq
+    local done = false
+    local entry = { handle = nil, timer = nil }
+    active_jobs[token] = entry
+
+    local function finish(success, res)
+        if done then return end
+        done = true
+        active_jobs[token] = nil
+        if entry.timer then
+            entry.timer:kill()
+            entry.timer = nil
+        end
+        on_finish(success, res)
+    end
+
+    entry.handle = mp.command_native_async(req, function(success, res)
+        finish(success, res)
+    end)
+
+    entry.timer = mp.add_timeout(JOB_TIMEOUT_SEC, function()
+        if done then return end
+        if entry.handle then
+            pcall(mp.abort_async_command, entry.handle)
+        end
+        finish(false, { status = -1, stderr = "timeout" })
+    end)
+end
+
+function M.shutdown()
+    is_shutting_down = true
+    queue = {}
+    bgra_queue = {}
+    for token, entry in pairs(active_jobs) do
+        if entry.timer then
+            entry.timer:kill()
+            entry.timer = nil
+        end
+        if entry.handle then
+            pcall(mp.abort_async_command, entry.handle)
+        end
+        active_jobs[token] = nil
+    end
 end
 
 function M.init(opts)
@@ -67,11 +133,12 @@ function M.has_jpg(thumb_key)
 end
 
 function M.has_bgra(thumb_key, w, h)
-    return file_exists(M.get_bgra_path(thumb_key, w, h))
+    return bgra_file_valid(M.get_bgra_path(thumb_key, w, h), w, h)
 end
 
 function M.remove_cache(thumb_key)
     os.remove(M.get_jpg_path(thumb_key))
+    latest_bgra_by_key[thumb_key] = nil
     local files = utils.readdir(bgra_dir, "files") or {}
     local prefix = thumb_key .. "_"
     for _, name in ipairs(files) do
@@ -107,17 +174,17 @@ local function dispatch_in_flight(lock_key, ok)
 end
 
 local function pump_queue()
-    while running < MAX_CONCURRENCY and #queue > 0 do
+    while not is_shutting_down and running < MAX_CONCURRENCY and #queue > 0 do
         local job = table.remove(queue, 1)
         running = running + 1
-        mp.command_native_async({
+        run_tracked_subprocess({
             name = "subprocess",
             args = job.args,
             playback_only = false,
             capture_stdout = false,
             capture_stderr = true,
         }, function(success, res)
-            running = running - 1
+            running = math.max(0, running - 1)
             local ok = success and res and res.status == 0 and atomic_replace(job.tmp, job.dst)
             if not ok then
                 os.remove(job.tmp)
@@ -132,7 +199,33 @@ local function pump_queue()
     end
 end
 
-local function enqueue_job(lock_key, args, tmp, dst, on_done, cooldown_sec)
+local function pump_bgra_queue()
+    while not is_shutting_down and bgra_running < MAX_BGRA_CONCURRENCY and #bgra_queue > 0 do
+        local job = table.remove(bgra_queue, 1)
+        bgra_running = bgra_running + 1
+        run_tracked_subprocess({
+            name = "subprocess",
+            args = job.args,
+            playback_only = false,
+            capture_stdout = false,
+            capture_stderr = true,
+        }, function(success, res)
+            bgra_running = math.max(0, bgra_running - 1)
+            local ok = success and res and res.status == 0 and atomic_replace(job.tmp, job.dst)
+            if not ok then
+                os.remove(job.tmp)
+                failed_at[job.lock_key] = mp.get_time()
+                local detail = (res and res.stderr and res.stderr ~= "") and res.stderr:sub(1, 240)
+                    or ("status=" .. tostring(res and res.status))
+                msg.info("bgra job failed (" .. tostring(job.lock_key) .. "): " .. detail)
+            end
+            dispatch_in_flight(job.lock_key, ok)
+            pump_bgra_queue()
+        end)
+    end
+end
+
+local function enqueue_job(lock_key, args, tmp, dst, on_done, cooldown_sec, is_fast_bgra)
     if in_flight[lock_key] then
         if on_done then
             table.insert(in_flight[lock_key], on_done)
@@ -146,8 +239,13 @@ local function enqueue_job(lock_key, args, tmp, dst, on_done, cooldown_sec)
         return
     end
     in_flight[lock_key] = on_done and { on_done } or {}
-    table.insert(queue, { lock_key = lock_key, args = args, tmp = tmp, dst = dst })
-    pump_queue()
+    if is_fast_bgra then
+        table.insert(bgra_queue, { lock_key = lock_key, args = args, tmp = tmp, dst = dst })
+        pump_bgra_queue()
+    else
+        table.insert(queue, { lock_key = lock_key, args = args, tmp = tmp, dst = dst })
+        pump_queue()
+    end
 end
 
 -- 通道 1：即时截取当前播放帧（<30ms，完美支持硬解与 Emby 网络流），后台异步缩至目标宽 JPG
@@ -167,9 +265,9 @@ function M.capture_current_frame(thumb_key, on_done)
         if on_done then on_done(false) end
         return
     end
-    local scaled_tmp = dst_jpg .. ".tmp.jpg"
+    local scaled_tmp = dst_jpg .. ".cur.tmp.jpg"
     in_flight_cur[thumb_key] = on_done and { on_done } or {}
-    mp.command_native_async({
+    run_tracked_subprocess({
         name = "subprocess",
         args = {
             ffmpeg_bin, "-hide_banner", "-loglevel", "error",
@@ -233,7 +331,7 @@ function M.capture_at_time(entry, on_done)
     end
 
     local dst_jpg = M.get_jpg_path(thumb_key)
-    local tmp_jpg = dst_jpg .. ".tmp.jpg"
+    local tmp_jpg = dst_jpg .. ".bg.tmp.jpg"
     local args
     if proxy_url then
         -- 复用与 thumbfast 100% 一致的 mpv 轻量参数访问本地 Rust 缓存代理，确保 cache_only 命中率与直连无代理冲突
@@ -266,11 +364,20 @@ end
 function M.ensure_bgra(entry, w, h, on_ready)
     local thumb_key = entry.thumb_key
     local bgra_path = M.get_bgra_path(thumb_key, w, h)
-    if file_exists(bgra_path) then
+    local cur_name = string.format("%s_%dx%d.bgra", thumb_key, w, h)
+    local prev_name = latest_bgra_by_key[thumb_key]
+    latest_bgra_by_key[thumb_key] = cur_name
+    if bgra_file_valid(bgra_path, w, h) then
+        if prev_name and prev_name ~= cur_name then
+            os.remove(utils.join_path(bgra_dir, prev_name))
+        end
         return bgra_path
     end
 
     local function convert_from_jpg()
+        if latest_bgra_by_key[thumb_key] ~= cur_name then
+            return
+        end
         local jpg_path = M.get_jpg_path(thumb_key)
         if not file_exists(jpg_path) then return end
         local tmp_bgra = bgra_path .. ".tmp"
@@ -285,19 +392,19 @@ function M.ensure_bgra(entry, w, h, on_ready)
             "-f", "rawvideo", "-pix_fmt", "bgra",
             "-y", tmp_bgra,
         }
-        local cur_name = string.format("%s_%dx%d.bgra", thumb_key, w, h)
         enqueue_job(string.format("bgra:%s:%dx%d", thumb_key, w, h), args, tmp_bgra, bgra_path, function(ok)
-            if ok then
-                local files = utils.readdir(bgra_dir, "files") or {}
-                local prefix = thumb_key .. "_"
-                for _, name in ipairs(files) do
-                    if name ~= cur_name and name:sub(1, #prefix) == prefix and name:find("%.bgra$") then
-                        os.remove(utils.join_path(bgra_dir, name))
+            if ok and bgra_file_valid(bgra_path, w, h) then
+                if latest_bgra_by_key[thumb_key] == cur_name then
+                    if prev_name and prev_name ~= cur_name then
+                        os.remove(utils.join_path(bgra_dir, prev_name))
                     end
+                    if on_ready then on_ready(bgra_path) end
+                else
+                    -- 旧尺寸任务晚于新尺寸完成，清理自身而非误删最新尺寸
+                    os.remove(bgra_path)
                 end
-                if on_ready then on_ready(bgra_path) end
             end
-        end)
+        end, nil, true)
     end
 
     if M.has_jpg(thumb_key) then
@@ -394,23 +501,6 @@ function M.gc_cache(active_thumb_keys, max_mb)
                 if total_bytes <= max_bytes then break end
             end
         end
-    end
-end
-
--- 退出时轻量清理过期 BGRA 热缓存（保留最近 max_files 张，向后兼容）
-function M.gc_bgra(max_files)
-    max_files = max_files or 64
-    local files = utils.readdir(bgra_dir, "files") or {}
-    if #files <= max_files then return end
-    local list = {}
-    for _, name in ipairs(files) do
-        local full = utils.join_path(bgra_dir, name)
-        local info = utils.file_info(full)
-        table.insert(list, { path = full, mtime = (info and info.mtime) or 0 })
-    end
-    table.sort(list, function(a, b) return a.mtime > b.mtime end)
-    for i = max_files + 1, #list do
-        os.remove(list[i].path)
     end
 end
 
