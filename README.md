@@ -19,7 +19,7 @@ mpv 原生帧缩略图视觉书签网格脚本（纯 Lua 实现，支持 Windows
 - **向后兼容与导出**：完整兼容既有 `mpvBookmark.log` 行格式，支持导出 FFMETADATA 章节文件与截图合集。
 
 ## 运行环境要求
-- **mpv（需 LuaJIT 编译版）**：数据层哈希依赖 LuaJIT 内置 `bit` 库（Windows 主流构建与 macOS Homebrew 默认即为 LuaJIT；部分 Linux 发行版自带 Lua 5.2 版 mpv 需切换为 LuaJIT 构建）。
+- **mpv（推荐 LuaJIT 编译版，兼容非 LuaJIT）**：内置 `bit` / `bit32` / 纯算术三层哈希回退，兼容各类 Linux/macOS/Windows 构建（推荐使用 LuaJIT 以获得更高性能与 Windows FFI 零子进程目录创建）。
 - **`ffmpeg`（必需）**：用于缩放缩略图、本地非当前帧截帧，以及将 JPG 转为 `overlay-add` 所需的 BGRA 位图。需确保 `ffmpeg` 在系统 `PATH` 中，或在 `visual_bookmark.conf` 中配置 `ffmpeg_path`。
 - **可选扩展**：`uosc`（用于进度条右键打书签）、[`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache)（用于网络流非当前帧零流量补图）。
 
@@ -44,6 +44,7 @@ mpv 原生帧缩略图视觉书签网格脚本（纯 Lua 实现，支持 Windows
 | :--- | :--- |
 | `方向键` / `鼠标滚轮` | 移动选中卡片 / 翻页 |
 | `Enter` / `左键点击` | 跳转到选中书签 |
+| `CTRL+左键` / `SHIFT+左键` / `CTRL+a` | 多选 / 范围选择 / 全选书签 |
 | `[` / `]` | 切换顶部标签（当前文件 / 全部 / 分组） |
 | `s` | 切换排序方式 |
 | `l` / 点击右上角布局按钮 | 切换网格布局密度（自动记忆） |
@@ -52,7 +53,24 @@ mpv 原生帧缩略图视觉书签网格脚本（纯 Lua 实现，支持 Windows
 | `g` | 切换或分配书签分组 |
 | `e` / `E` | 导出 FFMETADATA 章节 / 导出截图合集 |
 | `DEL` | 删除选中书签 |
-| `ESC` | 关闭书签网格 |
+| `ESC` / `右键` / 再次按打开快捷键（如 `h`） | 关闭书签网格（输入态下按对应字母键正常打字） |
+
+<details>
+<summary><b>展开查看 <code>script-opts/visual_bookmark.conf</code> 常用配置项</b></summary>
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `log_path` / `log_file` | `~~/files` / `mpvBookmark.log` | 书签日志目录与文件名 |
+| `cache_dir` / `cache_max_mb` | `~~/_cache/bookmarks` / `100` | 缩略图缓存目录与总容量上限（MB，`0` 不限制） |
+| `export_dir` / `ffmpeg_path` | `~~/exports` / `ffmpeg` | 导出目录与 `ffmpeg` 可执行文件路径 |
+| `groups` / `auto_group` | 留空 / `yes` | 固定自定义分组标签（逗号分隔）及自动识别“剧集/电影” |
+| `dedup_threshold_sec` / `resume_offset` | `2` / `-1` | 同位置防重复保存容差（秒）与跳转提前偏移（秒） |
+| `close_on_jump` / `delete_on_jump` | `yes` / `no` | 跳转后是否自动关闭网格 / 是否阅后即删 |
+| `mark_bookmark_as_chapter` / `toggle_threshold_sec` | `yes` / `5` | 同步进度条章节标记与右键进度条删除容差（秒） |
+| `capture_network_backfill` | `no` | 无 `mpv-stream-cache` 时是否允许对网络流后台拉流补图 |
+| `grid_layout` / `font` / `osd_messages` | `auto` / `Noto Sans CJK SC Medium` / `yes` | 初始默认布局、界面字体与 OSD 提示开关 |
+
+</details>
 
 ## 致谢与协议
 - 日志格式参考并兼容 [Eisa01/mpv-scripts](https://github.com/Eisa01/mpv-scripts) 的 `SimpleBookmark`。
