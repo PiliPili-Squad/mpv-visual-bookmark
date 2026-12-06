@@ -24,10 +24,11 @@ local SORT_MODES = {
 }
 
 local ass_overlay        = mp.create_osd_overlay("ass-events")
--- 保持 z < 0：mpv 中 overlay-add 位图位于 z = 0 层，ass_overlay 必须低于 0 才不会遮挡缩略图位图
-ass_overlay.z            = -5
+-- mpv 渲染层级：常规插件/弹幕 (z=0..1) < 模态底板天花板 (z=999) < overlay-add 位图 (z=1000) < uosc (z=2000)
+-- 一步设到 999 压住所有 z < 1000 的第三方插件，避免逐个打补丁，且不遮挡 overlay-add 缩略图
+ass_overlay.z            = 999
 local toast_overlay      = mp.create_osd_overlay("ass-events")
--- 高于 uosc OSD (z = 2000) 及 overlay-add 位图 (z = 0)，确保提示框在闲置/播放/网格下均不被遮挡
+-- 高于 uosc OSD (z = 2000) 及 overlay-add 位图 (z = 1000)，确保提示框在闲置/播放/网格下均不被遮挡
 toast_overlay.z          = 2100
 local is_open            = false
 local resize_timer       = nil
@@ -1813,7 +1814,7 @@ function M.open(entries)
     mp.set_property_bool("user-data/visual_bookmark/open", true)
     mp.commandv("script-message-to", "thumbfast", "clear")
     mp.commandv("script-message-to", "uosc", "disable-elements", "bookmark_grid",
-        "timeline,controls,top_bar,volume,idle_indicator,audio_indicator,pause_indicator,buffering_indicator")
+        "window_border,timeline,controls,top_bar,volume,idle_indicator,audio_indicator,pause_indicator,buffering_indicator")
 
     bind_grid_keys()
     mp.observe_property("mouse-pos", "native", on_mouse_move)
