@@ -15,8 +15,13 @@ mpv 原生帧缩略图视觉书签网格脚本（纯 Lua 实现，支持 Windows
 - **播放态与闲置态自适应**：打开网格时自动禁用 `uosc` 闲置指示器与底部控件避免穿模，关闭后完整恢复；高分屏/HiDPI 自适应缩放提示框与按钮。
 - **uosc 进度条右键一键打/删书签**：支持绑定 `uosc` 进度条右键在任意时间点快速添加或移除书签，并自动同步为进度条章节标记（配合 `mpv-stream-cache` 自动帧精确补截缩略图）。
 - **分组、搜索与备注**：支持自动/自定义分组、关键词高亮搜索、时间戳检索、内联备注编辑与进度条章节同步。
-- **零强依赖**：当前帧使用 mpv 原生截图，本地非当前帧可选 `ffmpeg` 补图；若同时安装 [`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache) 则自动低耦合探测并支持网络流零额外流量补图。
+- **灵活补图与低耦合协作**：当前帧使用 mpv 原生截图，本地非当前帧与卡片缩略图转码由 `ffmpeg` 完成；若同时安装 [`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache) 则自动低耦合探测并支持网络流零额外流量帧精确补图。
 - **向后兼容与导出**：完整兼容既有 `mpvBookmark.log` 行格式，支持导出 FFMETADATA 章节文件与截图合集。
+
+## 运行环境要求
+- **mpv（需 LuaJIT 编译版）**：数据层哈希依赖 LuaJIT 内置 `bit` 库（Windows 主流构建与 macOS Homebrew 默认即为 LuaJIT；部分 Linux 发行版自带 Lua 5.2 版 mpv 需切换为 LuaJIT 构建）。
+- **`ffmpeg`（必需）**：用于缩放缩略图、本地非当前帧截帧，以及将 JPG 转为 `overlay-add` 所需的 BGRA 位图。需确保 `ffmpeg` 在系统 `PATH` 中，或在 `visual_bookmark.conf` 中配置 `ffmpeg_path`。
+- **可选扩展**：`uosc`（用于进度条右键打书签）、[`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache)（用于网络流非当前帧零流量补图）。
 
 ## 安装方法
 1. 将 `scripts/visual_bookmark/` 复制到 mpv 配置目录的 `scripts/`（Windows 为 `portable_config/scripts/`，macOS/Linux 为 `~/.config/mpv/scripts/`）。

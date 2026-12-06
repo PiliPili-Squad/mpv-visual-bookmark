@@ -15,8 +15,13 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 - **Clean Idle & Playback Overlays**: Automatically disables `uosc` idle/indicator elements while open and restores them on close; HiDPI/4K-aware toast & button scaling.
 - **uosc Timeline Right-Click Bookmarking**: Right-click anywhere on the `uosc` timeline to toggle bookmarks and automatically sync them as chapter markers (with frame-accurate thumbnail backfilling via `mpv-stream-cache`).
 - **Groups, Search & Notes**: Auto/custom groups, highlighted keyword & timestamp search, inline note editing, and timeline chapter syncing.
-- **Zero Hard Dependencies**: Uses native mpv screenshots for current frames and optional `ffmpeg` for local non-current frames; automatically detects [`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache) if installed for zero-traffic network thumbnail backfilling.
+- **Flexible Thumbnailing & Low-Coupling Integration**: Uses native mpv screenshots for current frames and `ffmpeg` for local backfilling & BGRA rendering; automatically detects [`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache) if installed for zero-traffic, frame-accurate network thumbnail backfilling.
 - **Backward Compatible & Exportable**: Fully compatible with `mpvBookmark.log` format; exports FFMETADATA chapter files and screenshot collections.
+
+## Requirements
+- **mpv (built with LuaJIT)**: The bookmark store relies on LuaJIT's built-in `bit` library (default on mainstream Windows builds and macOS Homebrew; some Linux distros ship Lua 5.2 builds and require a LuaJIT-enabled mpv).
+- **`ffmpeg` (Required)**: Used to resize thumbnails, capture non-current local frames, and convert JPGs to BGRA bitmaps for `overlay-add`. Ensure `ffmpeg` is in `PATH` or set `ffmpeg_path` in `visual_bookmark.conf`.
+- **Optional**: `uosc` (for right-click timeline bookmarking) and [`mpv-stream-cache`](https://github.com/PiliPili-Squad/mpv-stream-cache) (for zero-traffic network thumbnail backfilling).
 
 ## Installation
 1. Copy `scripts/visual_bookmark/` into your mpv `scripts/` directory (`portable_config/scripts/` on Windows, `~/.config/mpv/scripts/` on macOS/Linux).
