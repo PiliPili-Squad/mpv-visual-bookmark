@@ -42,15 +42,15 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 ## In-Grid Keybindings
 | Key | Action |
 | :--- | :--- |
-| `Arrow Keys` / `Wheel` | Navigate cards / change page |
-| `Enter` / `Left Click` | Jump to selected bookmark |
+| `Arrow Keys` / `PGUP` / `PGDWN` / `Wheel` | Navigate cards / change page |
+| `Enter` / `Double Click` | Jump to selected bookmark (`Left Click` selects a card) |
 | `CTRL+Click` / `SHIFT+Click` / `CTRL+a` | Multi-select / range-select / select all |
-| `[` / `]` | Switch tabs (Current File / All / Groups) |
+| `TAB` | Switch tabs (Current File / All / Groups) |
+| `[` / `]` / Layout button | Cycle grid layout density (persisted) |
 | `s` | Toggle sort order |
-| `l` / Layout button | Cycle grid layout density (persisted) |
-| `/` | Search by keyword or timestamp |
+| `/` / `CTRL+f` | Search by keyword or timestamp |
 | `F2` | Edit bookmark note |
-| `g` | Assign or change group |
+| `g` / `G` | Assign or change group |
 | `e` / `E` | Export FFMETADATA chapters / screenshot pack |
 | `DEL` | Delete selected bookmark |
 | `ESC` / `Right Click` / Toggle key (e.g. `h`) | Close bookmark grid (letters still type normally in input mode) |
@@ -62,6 +62,7 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 | :--- | :--- | :--- |
 | `log_path` / `log_file` | `~~/files` / `mpvBookmark.log` | Bookmark log directory and filename |
 | `cache_dir` / `cache_max_mb` | `~~/_cache/bookmarks` / `100` | Thumbnail cache directory and total size cap in MB (`0` = unlimited) |
+| `thumb_width` | `640` | Cached JPG thumbnail width in pixels |
 | `export_dir` / `ffmpeg_path` | `~~/exports` / `ffmpeg` | Export output directory and `ffmpeg` binary path |
 | `groups` / `auto_group` | empty / `yes` | Custom tab groups (comma-separated) and auto TV/Movie grouping |
 | `dedup_threshold_sec` / `resume_offset` | `2` / `-1` | Nearby bookmark dedup window (sec) and jump offset (sec) |

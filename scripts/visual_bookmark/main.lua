@@ -1,5 +1,5 @@
--- visual_bookmark/main.lua — PotPlayer 风格帧缩略图视觉书签系统
--- 完全替代旧版纯文本列表，100% 兼容 mpvBookmark.log 与 uosc 右键进度条打书签
+-- visual_bookmark/main.lua — mpv 原生帧缩略图视觉书签系统
+-- 兼容 mpvBookmark.log 格式与 uosc 右键进度条打书签
 
 local mp       = require("mp")
 local options  = require("mp.options")
@@ -704,7 +704,7 @@ grid_ui.init({
     },
 })
 
--- 保持与既有 input.conf & uosc.conf 100% 兼容的入口名称
+-- 脚本快捷键与消息入口
 mp.add_key_binding(nil, "open-list", function()
     reload_entries()
     thumbs.clear_failed_cooldowns()

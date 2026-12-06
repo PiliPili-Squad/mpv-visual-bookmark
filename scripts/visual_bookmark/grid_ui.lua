@@ -1,5 +1,5 @@
--- grid_ui.lua — PotPlayer 风格原生卡片网格 UI（ASS 卡片框 + overlay-add 43..62 多图并发）
--- 交互：Windows 资源管理器风格（单击选中、双击/Enter 跳转、Ctrl/Shift 多选、[/] 布局、s 排序、g 归组、e/E 导出、F2 备注、/ 搜索、DEL 删除）
+-- grid_ui.lua — 原生卡片网格 UI（ASS 卡片框 + overlay-add 43..62 多图并发）
+-- 交互：Windows 资源管理器风格（单击选中、双击/Enter 跳转、Ctrl/Shift 多选、Ctrl+A 全选、TAB 切标签、[/] 布局、s 排序、g 归组、e/E 导出、F2 备注、/ 搜索、DEL 删除）
 
 local mp      = require("mp")
 local assdraw = require("mp.assdraw")
@@ -835,7 +835,7 @@ render = function(skip_bitmaps)
     local hint_fs = clamp(math.floor(13 * S), math.floor(L.H * 0.018), math.floor(17 * S))
     if not state.input_active then
         draw_text(ass, L.pad_x, bot_y, 4, hint_fs, cfg.fg_bgr, "55", false,
-            "Enter 跳转 · [/] 布局 · s 排序 · g 归组 · e/E 导出 · F2 备注 · / 搜索 · DEL 删除 · ESC 关闭")
+            "Enter 跳转 · TAB 切标签 · [/] 布局 · s 排序 · g 归组 · e/E 导出 · F2 备注 · / 搜索 · Ctrl+A 全选 · DEL 删除 · ESC 关闭")
     end
 
     local page_str = string.format("◀  第 %d / %d 页  ▶", state.page, total_pages)
