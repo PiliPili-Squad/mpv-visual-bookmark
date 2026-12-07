@@ -2086,6 +2086,7 @@ function M.open(entries)
     is_open = true
     mp.set_property_bool("user-data/visual_bookmark/open", true)
     mp.commandv("script-message-to", "thumbfast", "clear")
+    mp.commandv("script-message-to", "uosc", "close-menu")
     mp.commandv("script-message-to", "uosc", "disable-elements", "bookmark_grid",
         "window_border,timeline,controls,top_bar,volume,idle_indicator,audio_indicator,pause_indicator,buffering_indicator")
 
