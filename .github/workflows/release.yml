@@ -1,0 +1,34 @@
+name: Package Release Archive
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package release zip
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME:-dev}"
+          mkdir -p dist
+          zip -r "dist/mpv-visual-bookmark-${tag}.zip" \
+            script-opts/visual_bookmark.conf \
+            scripts/visual_bookmark/*.lua \
+            LICENSE README.md README_EN.md
+
+      - name: Upload Release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/mpv-visual-bookmark-*.zip
