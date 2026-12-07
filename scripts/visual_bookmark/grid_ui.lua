@@ -45,7 +45,9 @@ local tab_anim = {
 local toast_state = {
     timer = nil,
     hold_timer = nil,
+    active = nil, -- { title, subtitle, meta, accent_bgr }
 }
+local render_toast_frame
 
 local state = {
     all_entries    = {},
@@ -54,6 +56,7 @@ local state = {
     active_tab     = "all",
     layout_mode    = "auto",
     sort_mode      = "newest",
+    delete_on_jump = false,
     search_query   = "",
     page           = 1,
     cursor         = 1,
@@ -422,8 +425,11 @@ local function compute_layout()
     if lm.cols and lm.rows then
         cols, rows = lm.cols, lm.rows
     else
-        if W >= 1280 then cols, rows = 3, 3
-        elseif W >= 800 then cols, rows = 3, 2
+        local logical_w = W / math.max(1, hidpi)
+        if logical_w >= 2400 and H >= 1300 then cols, rows = 5, 4
+        elseif logical_w >= 1700 and H >= 950 then cols, rows = 4, 3
+        elseif logical_w >= 1100 then cols, rows = 3, 3
+        elseif logical_w >= 760 then cols, rows = 3, 2
         else cols, rows = 2, 2
         end
     end
@@ -481,7 +487,8 @@ local function compute_layout()
         W = W, H = H, scale = ui_scale, cols = cols, rows = rows, per_page = cols * rows,
         pad_x = pad_x, top_h = top_h, bot_h = bot_h,
         cards = cards, tab_rects = {},
-        layout_rect = nil, sort_rect = nil,
+        tab_more_rect = nil,
+        del_jump_rect = nil, layout_rect = nil, sort_rect = nil,
         prev_rect = nil, next_rect = nil,
     }
 end
@@ -523,8 +530,10 @@ render = function(skip_bitmaps)
     L.tab_rects  = {}
 
     if state.input_box and state.input_box.mode ~= "note" then
-        L.sort_rect   = nil
-        L.layout_rect = nil
+        L.tab_more_rect = nil
+        L.del_jump_rect = nil
+        L.sort_rect     = nil
+        L.layout_rect   = nil
         local ib = state.input_box
         local bar_w = clamp(math.floor(360 * S), math.floor(L.W * 0.60), L.W - L.pad_x * 2)
         local bar_h = math.max(math.floor(32 * S), tab_h + 2)
@@ -573,23 +582,139 @@ render = function(skip_bitmaps)
             draw_text(ass, text_x, bar_cy, 4, in_fs, cfg.fg_bgr, "00", false, shown .. "|")
         end
     else
+    -- 先计算右侧计数与微胶囊按钮（排序 / 布局 / 阅后即删）占宽，确定左侧标签区安全右边界，防止多分组溢出重叠
+    local right_info = {}
+    if state.search_query ~= "" then
+        table.insert(right_info, "🔍 " .. state.search_query)
+    end
+    local sel_n = selected_count()
+    if sel_n > 0 then
+        table.insert(right_info, string.format("已选 %d 项", sel_n))
+    end
+    table.insert(right_info, string.format("共 %d 条", total))
+    local right_str = table.concat(right_info, "   |   ")
+    local right_w   = math.ceil(utf8_display_width(right_str) * tab_fs)
+
+    local btn_fs   = clamp(math.floor(14 * S), tab_fs, math.floor(22 * S))
+    local btn_h    = math.max(math.floor(28 * S), tab_h)
+    local btn_y    = math.floor((L.top_h - btn_h) / 2)
+    local btn_r    = math.floor(btn_h / 2)
+    local btn_pad  = math.floor(24 * S)
+    local btn_gap  = math.floor(8 * S)
+    local info_gap = math.floor(14 * S)
+
+    local sort_label     = get_sort_mode_info(state.sort_mode).label
+    local layout_label   = get_layout_mode_info(state.layout_mode).label
+    local del_jump_label = state.delete_on_jump and "阅后即删: 开" or "阅后即删: 关"
+    local sort_w         = math.ceil(utf8_display_width(sort_label) * btn_fs) + btn_pad
+    local layout_w       = math.ceil(utf8_display_width(layout_label) * btn_fs) + btn_pad
+    local del_jump_w     = math.ceil(utf8_display_width(del_jump_label) * btn_fs) + btn_pad
+
+    local sort_x     = L.W - L.pad_x - right_w - info_gap - sort_w
+    local layout_x   = sort_x - btn_gap - layout_w
+    local del_jump_x = layout_x - btn_gap - del_jump_w
+
+    local min_tabs_w = math.floor(130 * S)
+    local show_sort     = (sort_x >= L.pad_x + min_tabs_w)
+    local show_layout   = show_sort and (layout_x >= L.pad_x + min_tabs_w)
+    local show_del_jump = show_layout and (del_jump_x >= L.pad_x + min_tabs_w)
+
+    local controls_left_x = L.W - L.pad_x - right_w
+    if show_del_jump then
+        controls_left_x = del_jump_x
+    elseif show_layout then
+        controls_left_x = layout_x
+    elseif show_sort then
+        controls_left_x = sort_x
+    end
+    local max_tabs_right = math.max(L.pad_x + 40, controls_left_x - math.floor(12 * S))
+
+    -- 计算可见标签列表（超出安全右边界时优先保留激活标签及相邻标签，尾部显示可点击的 “…” 切换胶囊）
+    local tab_gap = math.floor(10 * S)
+    local all_tab_items = {}
+    local active_idx = 1
+    local total_tabs_w = 0
+    for i, tab in ipairs(state.tabs) do
+        local tw = math.floor(utf8_display_width(tab.label) * tab_fs) + math.floor(28 * S)
+        all_tab_items[i] = { id = tab.id, label = tab.label, w = tw }
+        if state.active_tab == tab.id then active_idx = i end
+        total_tabs_w = total_tabs_w + tw + (i > 1 and tab_gap or 0)
+    end
+
+    local avail_tabs_w = max_tabs_right - L.pad_x
+    local chosen_indices = {}
+    local has_overflow = false
+    if total_tabs_w <= avail_tabs_w or #all_tab_items <= 1 then
+        for i = 1, #all_tab_items do chosen_indices[i] = i end
+    else
+        has_overflow = true
+        local more_w = math.floor(34 * S) + tab_gap
+        local budget = math.max(all_tab_items[active_idx].w, avail_tabs_w - more_w)
+        local picked = { [active_idx] = true }
+        local used_w = all_tab_items[active_idx].w
+        local lo, hi = active_idx - 1, active_idx + 1
+        while lo >= 1 or hi <= #all_tab_items do
+            local added_any = false
+            if lo >= 1 then
+                local need = all_tab_items[lo].w + tab_gap
+                if used_w + need <= budget then
+                    picked[lo] = true
+                    used_w = used_w + need
+                    added_any = true
+                end
+                lo = lo - 1
+            end
+            if hi <= #all_tab_items then
+                local need = all_tab_items[hi].w + tab_gap
+                if used_w + need <= budget then
+                    picked[hi] = true
+                    used_w = used_w + need
+                    added_any = true
+                end
+                hi = hi + 1
+            end
+            if not added_any and lo < 1 and hi > #all_tab_items then break end
+        end
+        for i = 1, #all_tab_items do
+            if picked[i] then table.insert(chosen_indices, i) end
+        end
+    end
+
     local active_tr = nil
-    for _, tab in ipairs(state.tabs) do
-        local label = tab.label
-        local tw = math.floor(utf8_display_width(label) * tab_fs) + 28
-        local tr = { id = tab.id, label = label, x = tx, y = tab_y, w = tw, h = tab_h }
+    for _, idx_t in ipairs(chosen_indices) do
+        local item = all_tab_items[idx_t]
+        local max_single_w = math.max(48, max_tabs_right - tx)
+        local tw = math.min(item.w, max_single_w)
+        local tr = { id = item.id, label = item.label, x = tx, y = tab_y, w = tw, h = tab_h }
         table.insert(L.tab_rects, tr)
-        if state.active_tab == tab.id then active_tr = tr end
-        tx = tx + tw + 10
+        if state.active_tab == item.id then active_tr = tr end
+        tx = tx + tw + tab_gap
+    end
+
+    L.tab_more_rect = nil
+    if has_overflow then
+        local more_w = math.floor(34 * S)
+        if tx + more_w <= max_tabs_right + 4 then
+            L.tab_more_rect = { x = tx, y = tab_y, w = more_w, h = tab_h }
+        end
     end
 
     -- 2a. 绘制全部暗色底槽
     for _, tr in ipairs(L.tab_rects) do
         draw_round_rect(ass, tr.x, tr.y, tr.w, tr.h, tab_r, "2E2C32", "40", nil, 0)
     end
+    if L.tab_more_rect then
+        local mr = L.tab_more_rect
+        local hov_more = (state.hovered_ui == "tab_more")
+        draw_round_rect(ass, mr.x, mr.y, mr.w, mr.h, tab_r,
+            hov_more and "46424C" or "2E2C32", hov_more and "18" or "40",
+            cfg.fg_bgr, hov_more and 1 or 0, hov_more and "50" or "FF")
+        draw_text(ass, mr.x + math.floor(mr.w / 2), mr.y + math.floor(mr.h / 2), 5,
+            tab_fs, cfg.fg_bgr, hov_more and "00" or "30", hov_more, "…")
+    end
     -- 2b. 绘制平滑滑动的白色激活胶囊
     if active_tr then
-        if not tab_anim.cur_x then
+        if not tab_anim.cur_x or tab_anim.cur_x + (tab_anim.cur_w or 0) > max_tabs_right + 4 then
             tab_anim.cur_x = active_tr.x
             tab_anim.cur_w = active_tr.w
         end
@@ -606,53 +731,39 @@ render = function(skip_bitmaps)
             active and cfg.bg_bgr or cfg.fg_bgr, active and "00" or (hov and "08" or "30"), active or hov, tr.label)
     end
 
-    -- 顶部右侧：搜索状态 + 多选计数 + 排序/布局微胶囊
-    local right_info = {}
-    if state.search_query ~= "" then
-        table.insert(right_info, "🔍 " .. state.search_query)
-    end
-    local sel_n = selected_count()
-    if sel_n > 0 then
-        table.insert(right_info, string.format("已选 %d 项", sel_n))
-    end
-    table.insert(right_info, string.format("共 %d 条", total))
-    local right_str = table.concat(right_info, "   |   ")
+    -- 2d. 绘制顶部右侧计数与微胶囊按钮
     draw_text(ass, L.W - L.pad_x, math.floor(L.top_h / 2), 6, tab_fs, cfg.fg_bgr, "30", false, right_str)
 
-    local right_w  = math.ceil(utf8_display_width(right_str) * tab_fs)
-    local btn_fs   = clamp(math.floor(14 * S), tab_fs, math.floor(22 * S))
-    local btn_h    = math.max(math.floor(28 * S), tab_h)
-    local btn_y    = math.floor((L.top_h - btn_h) / 2)
-    local btn_r    = math.floor(btn_h / 2)
-    local btn_pad  = math.floor(28 * S)
-    local btn_gap  = math.floor(10 * S)
-    local info_gap = math.floor(16 * S)
+    L.del_jump_rect = show_del_jump and { x = del_jump_x, y = btn_y, w = del_jump_w, h = btn_h } or nil
+    L.layout_rect   = show_layout   and { x = layout_x,   y = btn_y, w = layout_w,   h = btn_h } or nil
+    L.sort_rect     = show_sort     and { x = sort_x,     y = btn_y, w = sort_w,     h = btn_h } or nil
 
-    local sort_label   = get_sort_mode_info(state.sort_mode).label
-    local layout_label = get_layout_mode_info(state.layout_mode).label
-    local sort_w       = math.ceil(utf8_display_width(sort_label) * btn_fs) + btn_pad
-    local layout_w     = math.ceil(utf8_display_width(layout_label) * btn_fs) + btn_pad
-
-    local sort_x   = L.W - L.pad_x - right_w - info_gap - sort_w
-    local layout_x = sort_x - btn_gap - layout_w
-    if layout_x > tx + 8 then
-        L.sort_rect   = { x = sort_x, y = btn_y, w = sort_w, h = btn_h }
-        L.layout_rect = { x = layout_x, y = btn_y, w = layout_w, h = btn_h }
+    if L.del_jump_rect then
+        local hov_dj = (state.hovered_ui == "del_jump")
+        local on = state.delete_on_jump
+        local bg_c = on and (hov_dj and "463670" or "382A5C") or (hov_dj and "46424C" or "2E2C32")
+        local bd_c = on and "808AFF" or cfg.fg_bgr
+        draw_round_rect(ass, del_jump_x, btn_y, del_jump_w, btn_h, btn_r,
+            bg_c, (on or hov_dj) and "12" or "40",
+            bd_c, (on or hov_dj) and 1.2 or 1, on and "20" or (hov_dj and "38" or "B8"))
+        draw_text(ass, del_jump_x + math.floor(del_jump_w / 2), btn_y + math.floor(btn_h / 2), 5,
+            btn_fs, on and "9BA4FF" or cfg.fg_bgr, (on or hov_dj) and "00" or "20", on or hov_dj, del_jump_label)
+    end
+    if L.layout_rect then
         local hov_layout = (state.hovered_ui == "layout")
-        local hov_sort   = (state.hovered_ui == "sort")
         draw_round_rect(ass, layout_x, btn_y, layout_w, btn_h, btn_r,
             hov_layout and "46424C" or "2E2C32", hov_layout and "14" or "40",
             cfg.fg_bgr, hov_layout and 1.2 or 1, hov_layout and "38" or "B8")
         draw_text(ass, layout_x + math.floor(layout_w / 2), btn_y + math.floor(btn_h / 2), 5,
             btn_fs, cfg.fg_bgr, hov_layout and "00" or "20", hov_layout, layout_label)
+    end
+    if L.sort_rect then
+        local hov_sort = (state.hovered_ui == "sort")
         draw_round_rect(ass, sort_x, btn_y, sort_w, btn_h, btn_r,
             hov_sort and "46424C" or "2E2C32", hov_sort and "14" or "40",
             cfg.fg_bgr, hov_sort and 1.2 or 1, hov_sort and "38" or "B8")
         draw_text(ass, sort_x + math.floor(sort_w / 2), btn_y + math.floor(btn_h / 2), 5,
             btn_fs, cfg.fg_bgr, hov_sort and "00" or "20", hov_sort, sort_label)
-    else
-        L.sort_rect   = nil
-        L.layout_rect = nil
     end
     end -- end if state.input_box else
 
@@ -835,7 +946,7 @@ render = function(skip_bitmaps)
     local hint_fs = clamp(math.floor(13 * S), math.floor(L.H * 0.018), math.floor(17 * S))
     if not state.input_active then
         draw_text(ass, L.pad_x, bot_y, 4, hint_fs, cfg.fg_bgr, "55", false,
-            "Enter 跳转 · TAB 切标签 · [/] 布局 · s 排序 · g 归组 · e/E 导出 · F2 备注 · / 搜索 · Ctrl+A 全选 · DEL 删除 · ESC 关闭")
+            "Enter 跳转 · TAB 切标签 · [/] 布局 · s 排序 · g 归组 · d 阅后即删 · e/E 导出 · F2 备注 · / 搜索 · Ctrl+A 全选 · Ctrl+Z 撤销 · DEL 删除 · ESC 关闭")
     end
 
     local page_str = string.format("◀  第 %d / %d 页  ▶", state.page, total_pages)
@@ -949,6 +1060,34 @@ local function cycle_sort()
     render(false)
 end
 
+local function cycle_tab()
+    if #state.tabs < 2 then return end
+    local next_id = state.active_tab
+    for i, t in ipairs(state.tabs) do
+        if t.id == state.active_tab then
+            next_id = state.tabs[(i % #state.tabs) + 1].id
+            break
+        end
+    end
+    state.active_tab = next_id
+    state.page = 1; state.cursor = 1; state.selected = {}
+    rebuild_filtered()
+    render(false)
+    if state.layout and state.layout.tab_rects then
+        for _, tr in ipairs(state.layout.tab_rects) do
+            if tr.id == next_id then start_tab_anim(tr); break end
+        end
+    end
+end
+
+local function toggle_delete_on_jump()
+    state.delete_on_jump = not state.delete_on_jump
+    if cfg.callbacks.on_toggle_delete_on_jump then
+        cfg.callbacks.on_toggle_delete_on_jump(state.delete_on_jump)
+    end
+    render(true)
+end
+
 local function handle_click(mod)
     local mp_pos = mp.get_property_native("mouse-pos")
     if not mp_pos or not state.layout then return end
@@ -968,7 +1107,10 @@ local function handle_click(mod)
             return
         end
     end
-    -- 1b. 命中顶部右侧布局/排序微钮
+    -- 1a. 命中顶部溢出切换胶囊 “…”
+    if hit_test_rect(state.layout.tab_more_rect, mx, my) then cycle_tab(); return end
+    -- 1b. 命中顶部右侧阅后即删/布局/排序微钮
+    if hit_test_rect(state.layout.del_jump_rect, mx, my) then toggle_delete_on_jump(); return end
     if hit_test_rect(state.layout.layout_rect, mx, my) then cycle_layout(1); return end
     if hit_test_rect(state.layout.sort_rect, mx, my) then cycle_sort(); return end
     -- 2. 命中底部分页
@@ -1604,8 +1746,10 @@ end
 local function hit_test_ui(mx, my)
     local L = state.layout
     if not L then return nil end
+    if hit_test_rect(L.del_jump_rect, mx, my) then return "del_jump" end
     if hit_test_rect(L.layout_rect, mx, my) then return "layout" end
     if hit_test_rect(L.sort_rect, mx, my) then return "sort" end
+    if hit_test_rect(L.tab_more_rect, mx, my) then return "tab_more" end
     if hit_test_rect(L.prev_rect, mx, my) then return "prev" end
     if hit_test_rect(L.next_rect, mx, my) then return "next" end
     for _, tr in ipairs(L.tab_rects or {}) do
@@ -1625,11 +1769,25 @@ local function on_mouse_move(_, pos)
     end
 end
 
-local function on_dim_change()
+local function on_dim_change(_, dim)
     if not is_open then return end
+    if dim and dim.w and dim.h then
+        if dim.w == state.last_dim_w and dim.h == state.last_dim_h then
+            return
+        end
+        state.last_dim_w = dim.w
+        state.last_dim_h = dim.h
+    end
     if tab_anim.timer then tab_anim.timer:kill(); tab_anim.timer = nil end
     tab_anim.cur_x = nil
     tab_anim.cur_w = nil
+    -- 窗口拖拽缩放期间立即清除旧尺寸/旧坐标的 overlay-add 位图并实时重绘 ASS 卡片底框，消除左上角错位残影
+    clear_bitmap_overlays()
+    render(true)
+    if toast_state.active and not toast_state.timer then
+        local a = toast_state.active
+        render_toast_frame(a.title, a.subtitle, a.meta, a.accent_bgr, 1, 0)
+    end
     if resize_timer then resize_timer:kill() end
     resize_timer = mp.add_timeout(0.12, function()
         resize_timer = nil
@@ -1661,6 +1819,9 @@ KEY_BINDINGS = {
     { "WHEEL_UP",       "bm_wup",        function() change_page(-1) end },
     { "WHEEL_DOWN",     "bm_wdn",        function() change_page(1) end },
     { "DEL",            "bm_del",        handle_delete },
+    { "CTRL+z",         "bm_undo",       function()
+        if cfg.callbacks.on_undo then cfg.callbacks.on_undo() end
+    end },
     { "CTRL+a",         "bm_selall",     function()
         state.selected = {}
         for _, e in ipairs(state.filtered) do state.selected[e.uid] = true end
@@ -1672,29 +1833,12 @@ KEY_BINDINGS = {
     { "[",              "bm_layout_prev",function() cycle_layout(-1) end },
     { "]",              "bm_layout_next",function() cycle_layout(1) end },
     { "s",              "bm_sort",       cycle_sort },
+    { "d",              "bm_del_jump",   toggle_delete_on_jump },
     { "g",              "bm_group1",     handle_set_group },
     { "G",              "bm_group2",     handle_set_group },
     { "e",              "bm_exp_ch",     handle_export_chapters },
     { "E",              "bm_exp_shot",   handle_export_screenshots },
-    { "TAB",            "bm_tab",        function()
-        if #state.tabs < 2 then return end
-        local next_id = state.active_tab
-        for i, t in ipairs(state.tabs) do
-            if t.id == state.active_tab then
-                next_id = state.tabs[(i % #state.tabs) + 1].id
-                break
-            end
-        end
-        state.active_tab = next_id
-        state.page = 1; state.cursor = 1; state.selected = {}
-        rebuild_filtered()
-        render(false)
-        if state.layout and state.layout.tab_rects then
-            for _, tr in ipairs(state.layout.tab_rects) do
-                if tr.id == next_id then start_tab_anim(tr); break end
-            end
-        end
-    end },
+    { "TAB",            "bm_tab",        cycle_tab },
 }
 
 local function stop_toast_timers()
@@ -1702,7 +1846,13 @@ local function stop_toast_timers()
     if toast_state.hold_timer then toast_state.hold_timer:kill(); toast_state.hold_timer = nil end
 end
 
-local function render_toast_frame(title, subtitle, meta, dot_bgr, opacity, y_offset)
+local function dismiss_toast()
+    stop_toast_timers()
+    toast_state.active = nil
+    toast_overlay:remove()
+end
+
+render_toast_frame = function(title, subtitle, meta, dot_bgr, opacity, y_offset, force_style)
     local dim = mp.get_property_native("osd-dimensions")
     if not dim or dim.w < 200 or dim.h < 150 then return end
     local W, H = dim.w, dim.h
@@ -1725,7 +1875,10 @@ local function render_toast_frame(title, subtitle, meta, dot_bgr, opacity, y_off
 
     -- 网格打开期间：vo=gpu-next 下 overlay-add 位图绘制在 ASS 之上，
     -- 因此将 Toast 收拢为紧凑单行胶囊并严格放在顶部安全栏 (0..top_h) 内居中，物理避开卡片缩略图
-    if is_open and state.layout and state.layout.top_h and state.layout.top_h >= 36 then
+    local use_compact = (force_style == "compact")
+        or (force_style ~= "card" and is_open and state.layout and state.layout.top_h and state.layout.top_h >= 36)
+    if use_compact and state.layout and state.layout.top_h and state.layout.top_h >= 36 then
+        if toast_state.active then toast_state.active.style = "compact" end
         local safe_h = state.layout.top_h
         local c_fs   = clamp(math.floor(14 * S), math.floor(safe_h * 0.28), math.floor(18 * S))
         local c_pad_x = math.floor(16 * S)
@@ -1746,7 +1899,8 @@ local function render_toast_frame(title, subtitle, meta, dot_bgr, opacity, y_off
             max_box_w
         )
         local bx = math.floor((W - c_box_w) / 2)
-        local by = math.max(4, math.floor((safe_h - c_box_h) / 2)) + math.floor(y_offset * 0.4)
+        local max_by = math.max(2, safe_h - c_box_h - 4)
+        local by = clamp(2, math.floor((safe_h - c_box_h) / 2) + math.floor(y_offset * 0.4), max_by)
         local cy = by + math.floor(c_box_h / 2)
 
         local ass = assdraw.ass_new()
@@ -1764,6 +1918,7 @@ local function render_toast_frame(title, subtitle, meta, dot_bgr, opacity, y_off
         return
     end
 
+    if toast_state.active then toast_state.active.style = "card" end
     local w_title = dot_r * 2 + dot_gap + utf8_display_width(title) * title_fs
     local w_meta  = has_meta and (meta_gap + utf8_display_width(meta) * sub_fs) or 0
     local row1_w  = w_title + w_meta
@@ -1807,6 +1962,13 @@ end
 function M.show_toast(title, subtitle, meta, accent_bgr)
     if not title or title == "" then return end
     stop_toast_timers()
+    toast_state.active = {
+        title = title,
+        subtitle = subtitle,
+        meta = meta,
+        accent_bgr = accent_bgr,
+        style = is_open and "compact" or "card",
+    }
 
     local enter_dur = 0.12
     local hold_dur  = 1.80
@@ -1815,15 +1977,15 @@ function M.show_toast(title, subtitle, meta, accent_bgr)
 
     local function start_exit()
         local exit_t = mp.get_time()
+        local locked_style = toast_state.active and toast_state.active.style or (is_open and "compact" or "card")
         toast_state.timer = mp.add_periodic_timer(1 / 60, function()
             local p = clamp(0, (mp.get_time() - exit_t) / exit_dur, 1)
             local ease = p * p
             if p >= 1 then
-                stop_toast_timers()
-                toast_overlay:remove()
+                dismiss_toast()
                 return
             end
-            render_toast_frame(title, subtitle, meta, accent_bgr, 1 - ease, -6 * ease)
+            render_toast_frame(title, subtitle, meta, accent_bgr, 1 - ease, -6 * ease, locked_style)
         end)
     end
 
@@ -1856,6 +2018,7 @@ function M.init(options)
     else
         state.layout_mode = LAYOUT_MODES[1].id
     end
+    state.delete_on_jump = (options.delete_on_jump == true)
 end
 
 function M.is_open()
@@ -1928,11 +2091,20 @@ function M.open(entries)
 
     bind_grid_keys()
     mp.observe_property("mouse-pos", "native", on_mouse_move)
-    mp.observe_property("osd-dimensions", "native", on_dim_change)
 
     rebuild_filtered()
     if state.filtered[1] then state.selected[state.filtered[1].uid] = true end
     render(false)
+    if state.layout then
+        state.last_dim_w = state.layout.W
+        state.last_dim_h = state.layout.H
+    end
+    mp.observe_property("osd-dimensions", "native", on_dim_change)
+    -- 若打开网格瞬间仍有常规大 Toast 正在停留（例如刚按 g 保存书签后秒按 h 打开网格），立即切换为顶部安全区紧凑胶囊，避免被 overlay-add 缩略图遮挡
+    if toast_state.active and not toast_state.timer then
+        local a = toast_state.active
+        render_toast_frame(a.title, a.subtitle, a.meta, a.accent_bgr, 1, 0)
+    end
 end
 
 function M.close()
@@ -1945,6 +2117,7 @@ function M.close()
     if resize_timer then resize_timer:kill(); resize_timer = nil end
     if thumb_render_timer then thumb_render_timer:kill(); thumb_render_timer = nil end
     if tab_anim.timer then tab_anim.timer:kill(); tab_anim.timer = nil end
+    if toast_state.active then dismiss_toast() end
     mp.unobserve_property(on_mouse_move)
     mp.unobserve_property(on_dim_change)
     unbind_grid_keys()

@@ -35,6 +35,12 @@ local log_full_path   = store.resolve_log_path(o.log_path, o.log_file)
 local state_full_path = store.resolve_log_path("~~/files", "visual_bookmark_state.json")
 local entries         = store.load_all(log_full_path)
 local ui_state        = store.load_ui_state(state_full_path)
+if type(ui_state.delete_on_jump) == "boolean" then
+    o.delete_on_jump = ui_state.delete_on_jump
+end
+
+local MAX_UNDO_STACK = 20
+local undo_stack = {}
 
 local function parse_groups(str)
     local res = {}
@@ -290,7 +296,7 @@ local function persist()
     return true
 end
 
-local function delete_entries_by_uids(uid_set)
+local function delete_entries_by_uids(uid_set, del_opts)
     local target_keys = {}
     for _, e in ipairs(entries) do
         if uid_set[e.uid] then
@@ -304,15 +310,13 @@ local function delete_entries_by_uids(uid_set)
         return
     end
 
-    local kept, removed_keys, removed = {}, {}, 0
-    local kept_keys = {}
-    for _, e in ipairs(entries) do
+    local kept, removed_items, removed = {}, {}, 0
+    for i, e in ipairs(entries) do
         if target_keys[entry_stable_key(e)] then
-            removed_keys[e.thumb_key] = true
+            table.insert(removed_items, { entry = e, index = i })
             removed = removed + 1
         else
             table.insert(kept, e)
-            kept_keys[e.thumb_key] = true
         end
     end
     if removed > 0 then
@@ -324,13 +328,67 @@ local function delete_entries_by_uids(uid_set)
             toast("删除书签失败", "写入日志失败: " .. tostring(err or ""), nil, "808AFF")
             return
         end
-        for tk in pairs(removed_keys) do
-            if not kept_keys[tk] then
-                thumbs.remove_cache(tk)
-            end
+        -- 不立即删除磁盘冷存 JPG，交由 shutdown 时 gc_cache 清理，保证同会话内 Ctrl+Z 撤销可无损复用原缩略图
+        table.insert(undo_stack, { items = removed_items })
+        if #undo_stack > MAX_UNDO_STACK then
+            table.remove(undo_stack, 1)
         end
-        toast(string.format("已删除 %d 条书签", removed), nil, string.format("剩余 %d 条", #entries), "808AFF")
+        local undo_hint = grid_ui.is_open() and "按 Ctrl+Z 可撤销" or "书签页按 Ctrl+Z 可撤销"
+        if del_opts and del_opts.from_jump then
+            local title = removed_items[1] and store.utf8_truncate(removed_items[1].entry.title, 30) or nil
+            toast("已跳转并删除书签", title, undo_hint, "808AFF")
+        else
+            toast(string.format("已删除 %d 条书签", removed), undo_hint, string.format("剩余 %d 条", #entries), "808AFF")
+        end
     end
+end
+
+local function undo_last_delete()
+    if #undo_stack == 0 then
+        toast("无可撤销的删除记录", nil, nil, "B0A89E")
+        return
+    end
+    if not reload_entries() then
+        toast("读取书签日志失败", "已中止撤销以保护历史记录", nil, "808AFF")
+        return
+    end
+
+    local snapshot = table.remove(undo_stack)
+    local prev_entries = entries
+    local next_entries = {}
+    local existing_keys = {}
+    for _, e in ipairs(entries) do
+        table.insert(next_entries, e)
+        existing_keys[entry_stable_key(e)] = true
+    end
+
+    -- 按原索引升序插回，跳过已存在的重复项
+    table.sort(snapshot.items, function(a, b) return (a.index or 1) < (b.index or 1) end)
+    local restored = 0
+    for _, item in ipairs(snapshot.items) do
+        local key = entry_stable_key(item.entry)
+        if not existing_keys[key] then
+            local pos = math.max(1, math.min(item.index or 1, #next_entries + 1))
+            table.insert(next_entries, pos, item.entry)
+            existing_keys[key] = true
+            restored = restored + 1
+        end
+    end
+
+    if restored == 0 then
+        toast("目标书签已存在，无需恢复", nil, nil, "B0A89E")
+        return
+    end
+
+    entries = next_entries
+    local ok, err = persist()
+    if not ok then
+        entries = prev_entries
+        table.insert(undo_stack, snapshot)
+        toast("撤销删除失败", "写入日志失败: " .. tostring(err or ""), nil, "808AFF")
+        return
+    end
+    toast(string.format("已恢复 %d 条书签", restored), nil, string.format("共 %d 条", #entries), "A8E6B0")
 end
 
 local function save_bookmark(file_only, target_time_override)
@@ -567,7 +625,7 @@ local function jump_to_entry(entry)
     end
 
     if o.delete_on_jump then
-        delete_entries_by_uids({ [entry.uid] = true })
+        delete_entries_by_uids({ [entry.uid] = true }, { from_jump = true })
     end
 end
 
@@ -689,17 +747,26 @@ grid_ui.init({
     thumbs      = thumbs,
     groups      = parse_groups(o.groups),
     font         = o.font,
-    grid_layout  = o.grid_layout,
-    saved_layout = ui_state.layout_mode,
+    grid_layout    = o.grid_layout,
+    saved_layout   = ui_state.layout_mode,
+    delete_on_jump = o.delete_on_jump,
     callbacks = {
         on_jump               = jump_to_entry,
         on_delete             = delete_entries_by_uids,
+        on_undo               = undo_last_delete,
         on_edit_note          = edit_entry_note,
         on_set_group          = set_entries_group,
         on_export_chapters    = export_chapters,
         on_export_screenshots = export_screenshots,
         on_layout_change      = function(mode)
             store.save_ui_state(state_full_path, { layout_mode = mode })
+        end,
+        on_toggle_delete_on_jump = function(enabled)
+            o.delete_on_jump = enabled and true or false
+            store.save_ui_state(state_full_path, { delete_on_jump = o.delete_on_jump })
+            toast(o.delete_on_jump and "阅后即删：已开启" or "阅后即删：已关闭",
+                o.delete_on_jump and "跳转至书签后将自动删除该项" or "跳转至书签后保留原书签",
+                nil, o.delete_on_jump and "808AFF" or "A8E6B0")
         end,
     },
 })

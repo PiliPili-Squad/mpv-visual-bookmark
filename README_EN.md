@@ -11,7 +11,7 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 | ![Search](./assets/search.jpg) | ![Toast](./assets/toast.jpg) | ![Timeline Bookmark](./assets/timeline-bookmark.jpg) |
 
 ## Features
-- **Native Thumbnail Card Grid**: Supports `auto` / `2x2` / `3x3` / `4x3` / `5x4` layouts and automatically remembers your last manually selected layout in `~~/files/visual_bookmark_state.json`.
+- **Native Thumbnail Card Grid**: Supports `auto` / `2x2` / `3x3` / `4x3` / `5x4` layouts (`auto` adapts across all 5 densities by window resolution & HiDPI scale) and automatically persists your layout and delete-on-jump toggle in `~~/files/visual_bookmark_state.json`.
 - **Clean Idle & Playback Overlays**: Automatically disables `uosc` idle/indicator elements while open and restores them on close; HiDPI/4K-aware toast & button scaling.
 - **uosc Timeline Right-Click Bookmarking**: Right-click anywhere on the `uosc` timeline to toggle bookmarks and automatically sync them as chapter markers (with frame-accurate thumbnail backfilling via `mpv-stream-cache`).
 - **Groups, Search & Notes**: Auto/custom groups, highlighted keyword & timestamp search, inline note editing, and timeline chapter syncing.
@@ -48,11 +48,13 @@ A native frame-thumbnail visual bookmark grid for mpv (pure Lua, cross-platform 
 | `TAB` | Switch tabs (Current File / All / Groups) |
 | `[` / `]` / Layout button | Cycle grid layout density (persisted) |
 | `s` | Toggle sort order |
+| `d` / Delete-on-jump button | Toggle delete-on-jump mode (persisted) |
 | `/` / `CTRL+f` | Search by keyword or timestamp |
 | `F2` | Edit bookmark note |
 | `g` / `G` | Assign or change group |
 | `e` / `E` | Export FFMETADATA chapters / screenshot pack |
 | `DEL` | Delete selected bookmark |
+| `CTRL+z` | Undo last deletion (lossless in-session restore with thumbnails) |
 | `ESC` / `Right Click` / Toggle key (e.g. `h`) | Close bookmark grid (letters still type normally in input mode) |
 
 <details>
