@@ -75,6 +75,46 @@ mpv 原生帧缩略图视觉书签网格脚本（纯 Lua 实现，支持 Windows
 
 </details>
 
+## 与 uosc 章节显示的协作说明
+默认配置 `mark_bookmark_as_chapter=yes` 会将书签以 `[书签] <标签>` 写入 mpv 的 `chapter-list`，以便在进度条上直观显示书签刻度。
+
+如果视频本身包含原生章节且你使用的是未修改的 `uosc`，进度条悬停章节名、顶栏当前章节与章节剩余时间也会将 `[书签]` 条目当作普通章节展示。如需避免干扰，可二选一：
+- **零改代码**：在 `script-opts/visual_bookmark.conf` 中关闭 `mark_bookmark_as_chapter=no`（仅关闭进度条刻度同步，不影响书签网格与跳转）。
+- **保留进度条刻度并过滤 `uosc` 章节标题（可选）**：在 `scripts/uosc/elements/Timeline.lua` 与 `TopBar.lua` 查找当前/下一章节时跳过 `c.title:find('^%[书签%]')`：
+
+<details>
+<summary><b>展开查看 uosc 可选过滤片段（Timeline.lua / TopBar.lua）</b></summary>
+
+1. `uosc/elements/Timeline.lua`（进度条悬停章节名）：
+```lua
+local chapter = hovered_chapter
+if not chapter then
+	local _
+	_, chapter = itable_find(state.chapters, function(c)
+		return hovered_seconds >= c.time and not (c.title and c.title:find('^%[书签%]'))
+	end, #state.chapters, 1)
+end
+```
+
+2. `uosc/elements/TopBar.lua`（顶栏当前章节与下一章节剩余时间）：
+```lua
+-- TopBar:select_current_chapter()
+_, current_chapter = itable_find(state.chapters, function(c)
+	return state.time >= c.time and not (c.title and c.title:find('^%[书签%]'))
+end, #state.chapters, 1)
+
+-- TopBar:render() 中查找 next_chapter
+local next_chapter = nil
+if self.current_chapter.index < #state.chapters then
+	local _
+	_, next_chapter = itable_find(state.chapters, function(c)
+		return not (c.title and c.title:find('^%[书签%]'))
+	end, self.current_chapter.index + 1, #state.chapters)
+end
+```
+
+</details>
+
 ## 致谢与协议
 - 日志格式参考并兼容 [Eisa01/mpv-scripts](https://github.com/Eisa01/mpv-scripts) 的 `SimpleBookmark`。
 - 本项目采用 [MIT License](./LICENSE) 开源。
